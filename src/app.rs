@@ -4,6 +4,7 @@
 mod view;
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -12,16 +13,17 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, TextureHandle, TextureId, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::identify::{self, Answer, Place, Question, Scores};
 use crate::mpv::{self, Lib, Player, Screen, Stills, Target, Use};
-use crate::picture::{self, Look};
+use crate::picture::Look;
 use crate::sound::{self, Link, Verdict};
 use crate::theme::{self, ThemeChoice};
 use crate::titles::{self, Claim};
-use crate::tmdb::{Choice, Client, Official};
+use crate::tmdb::{Choice, Client, Official, Part};
 
 /// The window without files.
 pub const EMPTY_SIZE: [f32; 2] = [480.0, 250.0];
-const LOADED_SIZE: [f32; 2] = [660.0, 700.0];
+const LOADED_SIZE: [f32; 2] = [660.0, 730.0];
 /// Snapshots per file.
 const SHOTS: usize = 6;
 /// Twice the size of the still pictures.
@@ -84,24 +86,109 @@ enum Pass {
     Close,
 }
 
-/// The frame that looks most like an official picture.
+/// The official pictures of a whole season, or of a movie, which files are searched for.
+struct Gallery {
+    /// The show and the season. `None` for a movie.
+    season: Option<(u64, u32)>,
+    /// The movie is the only one.
+    parts: Vec<Part>,
+    /// For each picture, the index of its part.
+    owners: Vec<usize>,
+    looks: Vec<Look>,
+    textures: Vec<TextureHandle>,
+}
+
+impl Gallery {
+    fn new(ctx: &egui::Context, season: Option<(u64, u32)>, mut parts: Vec<Part>) -> Self {
+        let (mut owners, mut looks, mut textures) = (Vec::new(), Vec::new(), Vec::new());
+        for (owner, part) in parts.iter_mut().enumerate() {
+            for picture in std::mem::take(&mut part.pictures) {
+                owners.push(owner);
+                looks.push(Look::new(&picture));
+                textures.push(texture(ctx, &picture));
+            }
+        }
+        // A picture that several episodes have, such as the show's logo, tells nothing.
+        let shared: Vec<bool> = (0..looks.len())
+            .map(|i| (0..looks.len()).any(|j| owners[i] != owners[j] && looks[i].likeness(&looks[j]) > 0.98))
+            .collect();
+        let mut keep = shared.iter().map(|s| !s);
+        owners.retain(|_| keep.next().unwrap());
+        let mut keep = shared.iter().map(|s| !s);
+        looks.retain(|_| keep.next().unwrap());
+        let mut keep = shared.iter().map(|s| !s);
+        textures.retain(|_| keep.next().unwrap());
+        Self { season, parts, owners, looks, textures }
+    }
+
+    fn question<'a>(&'a self, expected: &'a [bool], duration: f64) -> Question<'a> {
+        // Movies have no recaps.
+        Question { pictures: &self.owners, expected, duration, recaps: self.season.is_some() }
+    }
+}
+
+/// The frame shown as the result of a search.
 struct Best {
-    score: f32,
-    time: f64,
+    place: Place,
     /// Which official picture.
     picture: usize,
     texture: TextureHandle,
 }
 
-#[derive(Default)]
+/// The search for the official pictures in one file.
 struct Search {
+    /// `None` while the season's pictures are being fetched.
+    gallery: Option<Rc<Gallery>>,
+    /// Which of the gallery's parts the file should be.
+    expected: Vec<bool>,
+    duration: f64,
     asked: usize,
     done: usize,
-    /// The best scores so far and their times.
-    top: Vec<(f32, f64)>,
+    scores: Scores,
+    /// The frame that looks most like each picture.
+    frames: Vec<Option<(Place, Arc<image::RgbaImage>)>>,
     best: Option<Best>,
     pass: Pass,
-    finished: bool,
+    /// Set when it's finished.
+    answer: Option<Answer>,
+}
+
+impl Search {
+    fn new(duration: f64) -> Self {
+        Self {
+            gallery: None,
+            expected: Vec::new(),
+            duration,
+            asked: 0,
+            done: 0,
+            scores: Scores::default(),
+            frames: Vec::new(),
+            best: None,
+            pass: Pass::Quick,
+            answer: None,
+        }
+    }
+
+    fn part(&self, index: usize) -> Option<&Part> {
+        self.gallery.as_ref()?.parts.get(index)
+    }
+
+    /// The numbers of the episodes.
+    fn numbers(&self, parts: &[usize]) -> Vec<u32> {
+        parts.iter().filter_map(|p| Some(self.part(*p)?.number)).collect()
+    }
+
+    /// The numbers of the episodes the answer names, if it's sure.
+    fn sure_of(&self) -> Option<Vec<u32>> {
+        match self.answer.as_ref()? {
+            Answer::Right => {
+                let parts: Vec<usize> = (0..self.expected.len()).filter(|p| self.expected[*p]).collect();
+                Some(self.numbers(&parts))
+            }
+            Answer::Other(part) => Some(self.numbers(&[*part])),
+            _ => None,
+        }
+    }
 }
 
 /// One of the two files.
@@ -122,16 +209,21 @@ struct Side {
 }
 
 enum Message {
-    /// How far apart the two files are, or why that can't be told.
-    Sound(Result<Verdict, String>),
-    Official(Box<Result<Official, String>>),
+    /// How far apart the two files are, or why that can't be told. With the generation it's for.
+    Sound(u64, Result<Verdict, String>),
+    /// For these sides, each with the number of its request.
+    Official([Option<u64>; 2], Box<Result<Official, String>>),
+    /// The episodes of a season of a show.
+    Season((u64, u32), Result<Vec<Part>, String>),
 }
 
+/// What a file should be.
+#[derive(Clone)]
 enum Episode {
     Nothing,
     Loading,
     Failed(String),
-    Found(Box<Official>, Vec<TextureHandle>, Arc<Vec<Look>>),
+    Found(Arc<Official>, Vec<TextureHandle>),
 }
 
 /// The background check of the soundtracks.
@@ -164,13 +256,22 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     /// Goes up when the files change, so that late answers are ignored.
     generation: u64,
-    episode: Episode,
-    episode_generation: u64,
+    /// What each file should be. Usually the same for both.
+    episodes: [Episode; 2],
+    episode_generations: [u64; 2],
+    /// What was last read from the names, so that it's only looked up when that changes.
+    named: [Option<Claim>; 2],
+    /// The side whose official episode is shown, if they differ.
+    focus: usize,
+    /// The seasons fetched last.
+    galleries: Vec<Rc<Gallery>>,
+    /// The season being fetched, and how to stop that.
+    fetching: Option<((u64, u32), Arc<AtomicBool>)>,
     /// The fields to look something else up.
     editing: bool,
     edit: (String, String, String, String),
-    tx: Sender<(u64, Message)>,
-    rx: Receiver<(u64, Message)>,
+    tx: Sender<Message>,
+    rx: Receiver<Message>,
     /// Files chosen with the file dialog, and the side they are for.
     chosen: Arc<Mutex<Vec<(usize, PathBuf)>>>,
     /// From the command line; opened once the window is there.
@@ -211,8 +312,12 @@ impl App {
             check: Check::Waiting,
             cancel: Arc::default(),
             generation: 0,
-            episode: Episode::Nothing,
-            episode_generation: 0,
+            episodes: [Episode::Nothing, Episode::Nothing],
+            episode_generations: [0, 0],
+            named: [None, None],
+            focus: 0,
+            galleries: Vec::new(),
+            fetching: None,
             editing: false,
             edit: Default::default(),
             tx,
@@ -256,6 +361,9 @@ impl App {
                 }
             }
         }
+        if !videos.is_empty() {
+            self.look_up_names();
+        }
         for path in others {
             if is(&path, SUBTITLES) {
                 let side = on.or(if self.sides[0].is_some() { Some(0) } else { Some(1) });
@@ -297,7 +405,6 @@ impl App {
                     let size = Vec2::from(self.settings.size).max(Vec2::new(520.0, 420.0));
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 }
-                self.look_up_if_new();
             }
             Err(e) => self.message = Some(e),
         }
@@ -306,6 +413,7 @@ impl App {
     /// Takes a file away, and what depends on both.
     fn close(&mut self, side: usize) {
         self.sides[side] = None;
+        self.named[side] = None;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         self.generation += 1;
@@ -332,8 +440,8 @@ impl App {
         self.now = 0.0;
         self.settle = None;
         self.message = None;
-        self.episode = Episode::Nothing;
-        self.episode_generation += 1;
+        self.look_up_names();
+        self.stop_searches();
         self.editing = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(EMPTY_SIZE.into()));
     }
@@ -483,22 +591,24 @@ impl App {
             }
         }
         self.take_stills(ctx);
-        while let Ok((generation, message)) = self.rx.try_recv() {
+        while let Ok(message) = self.rx.try_recv() {
             match message {
-                Message::Sound(result) if generation == self.generation => self.sound_checked(result),
-                Message::Official(result) if generation == self.episode_generation => {
-                    for side in self.sides.iter_mut().flatten() {
-                        stop_search(side);
-                    }
-                    self.episode = match *result {
+                Message::Sound(generation, result) if generation == self.generation => self.sound_checked(result),
+                Message::Official(requests, result) => {
+                    let episode = match *result {
                         Err(e) => Episode::Failed(e),
                         Ok(official) => {
-                            let looks = official.pictures.iter().map(Look::new).collect();
                             let textures = official.pictures.iter().map(|p| texture(ctx, p)).collect();
-                            Episode::Found(Box::new(official), textures, Arc::new(looks))
+                            Episode::Found(Arc::new(official), textures)
                         }
                     };
+                    for (i, request) in requests.into_iter().enumerate() {
+                        if request == Some(self.episode_generations[i]) {
+                            self.episodes[i] = episode.clone();
+                        }
+                    }
                 }
+                Message::Season(season, result) => self.season_fetched(ctx, season, result),
                 _ => {}
             }
         }
@@ -517,7 +627,7 @@ impl App {
             (self.tx.clone(), self.screen.ctx.clone(), self.cancel.clone(), self.generation);
         std::thread::spawn(move || {
             let result = sound::compare(&lib, &a, &b, &cancel);
-            let _ = tx.send((generation, Message::Sound(result)));
+            let _ = tx.send(Message::Sound(generation, result));
             ctx.request_repaint();
         });
     }
@@ -585,16 +695,12 @@ impl App {
     }
 
     fn take_stills(&mut self, ctx: &egui::Context) {
-        let looks = match &self.episode {
-            Episode::Found(_, _, looks) => looks.clone(),
-            _ => Arc::default(),
-        };
         for side in self.sides.iter_mut().flatten() {
             let Some(stills) = &mut side.stills else { continue };
             if let Some(still) = stills.poll() {
                 match still.tag {
                     Purpose::Shot(shot) => side.shots[shot] = Some(texture(ctx, &still.image)),
-                    Purpose::Search(pass) => searched(side, ctx, &looks, &still.image, still.time, pass),
+                    Purpose::Search(pass) => searched(side, ctx, still.image, still.time, pass),
                 }
             }
             if side.stills.as_ref().is_some_and(Stills::working) {
@@ -605,61 +711,251 @@ impl App {
 
     // ----- the official episode -----
 
-    /// Looks up what the names say, unless that's shown already.
-    fn look_up_if_new(&mut self) {
-        let Some(claim) = self.claim() else { return };
-        let same = match &self.episode {
-            Episode::Found(official, ..) => official.claim == claim,
-            _ => false,
-        };
-        if !same {
-            self.look_up(claim, None);
+    /// Looks up what the names say, for the files that are new.
+    fn look_up_names(&mut self) {
+        let mut wanted: [Option<Claim>; 2] = [None, None];
+        for (i, wanted) in wanted.iter_mut().enumerate() {
+            let claim = self.claim(i);
+            if claim.is_some() && claim == self.named[i] {
+                continue;
+            }
+            self.named[i] = claim.clone();
+            // The other file, or the one that was here before, can have the same name.
+            let known = self.episodes.iter().find(|e| match e {
+                Episode::Found(official, _) => Some(&official.claim) == claim.as_ref(),
+                _ => false,
+            });
+            let known = known.cloned();
+            self.set_episode(i, known.clone().unwrap_or(Episode::Nothing));
+            if known.is_none() {
+                *wanted = claim;
+            }
+        }
+        match wanted {
+            [Some(a), Some(b)] if a == b => self.look_up([true, true], a, None),
+            [a, b] => {
+                if let Some(a) = a {
+                    self.look_up([true, false], a, None);
+                }
+                if let Some(b) = b {
+                    self.look_up([false, true], b, None);
+                }
+            }
         }
     }
 
-    /// What the names say the video is: A's, or B's if A's name says nothing useful.
-    fn claim(&self) -> Option<Claim> {
-        let claims: Vec<&Claim> = self.sides.iter().flatten().map(|s| &s.claim).collect();
-        let good = claims.iter().find(|c| c.episode.is_some() && !c.title.is_empty());
-        good.or(claims.iter().find(|c| !c.title.is_empty())).map(|c| (*c).clone())
+    /// What a file should be, by its own name, or by the other's if its own says too little.
+    fn claim(&self, side: usize) -> Option<Claim> {
+        let own = &self.sides[side].as_ref()?.claim;
+        let other = self.sides[1 - side].as_ref().map(|s| &s.claim).filter(|c| !c.title.is_empty());
+        expected(own, other).cloned()
     }
 
-    fn look_up(&mut self, claim: Claim, pick: Option<Choice>) {
-        let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
-        self.edit = (
-            claim.title.clone(),
-            number(claim.year),
-            number(claim.episode.map(|e| e.0)),
-            number(claim.episode.map(|e| e.1)),
-        );
-        self.episode_generation += 1;
-        if self.settings.tmdb_key.trim().is_empty() {
-            self.episode = Episode::Nothing;
+    fn set_episode(&mut self, side: usize, episode: Episode) {
+        self.episode_generations[side] += 1;
+        self.episodes[side] = episode;
+        if let Some(side) = &mut self.sides[side] {
+            stop_search(side);
+        }
+    }
+
+    fn look_up(&mut self, sides: [bool; 2], claim: Claim, pick: Option<Choice>) {
+        let ready = !self.settings.tmdb_key.trim().is_empty();
+        let mut requests = [None, None];
+        for i in (0..2).filter(|i| sides[*i]) {
+            self.set_episode(i, if ready { Episode::Loading } else { Episode::Nothing });
+            requests[i] = Some(self.episode_generations[i]);
+        }
+        if !ready {
             return;
         }
-        self.episode = Episode::Loading;
         let client = Client::new(&self.settings.tmdb_key);
-        let (tx, ctx, generation) = (self.tx.clone(), self.screen.ctx.clone(), self.episode_generation);
+        let (tx, ctx) = (self.tx.clone(), self.screen.ctx.clone());
         std::thread::spawn(move || {
             let result = client.look_up(&claim, pick);
-            let _ = tx.send((generation, Message::Official(Box::new(result))));
+            let _ = tx.send(Message::Official(requests, Box::new(result)));
             ctx.request_repaint();
         });
     }
 
-    /// Goes through both files to find the frames that look like the official pictures.
-    fn search_pictures(&mut self) {
-        for side in self.sides.iter_mut().flatten() {
-            stop_search(side);
-            let Some(stills) = side.stills.as_mut().filter(|s| !s.failed()) else { continue };
-            let asked = ask_through(stills, side.player.state.duration, 500.0, Pass::Quick);
-            side.search = Some(Search { asked, ..Search::default() });
+    /// Whether both files should be the same episode or movie.
+    fn same_expected(&self) -> bool {
+        match &self.episodes {
+            [Episode::Found(a, _), Episode::Found(b, _)] => a.is_same(b),
+            [Episode::Found(..), _] | [_, Episode::Found(..)] => false,
+            _ => self.named[0] == self.named[1],
+        }
+    }
+
+    /// The side whose official episode is shown, and the sides it's for.
+    fn shown(&self) -> (usize, [bool; 2]) {
+        let open = self.sides.each_ref().map(Option::is_some);
+        if open == [true, true] && self.same_expected() {
+            return (0, open);
+        }
+        let focus = if open[self.focus] { self.focus } else { 1 - self.focus };
+        (focus, [focus == 0, focus == 1])
+    }
+
+    // ----- which episode it really is -----
+
+    /// Goes through the files to find the frames that look like the official pictures.
+    fn identify(&mut self, ctx: &egui::Context) {
+        self.stop_searches();
+        for i in 0..2 {
+            let Episode::Found(official, _) = &self.episodes[i] else { continue };
+            let Some(side) = self.sides[i].as_mut().filter(|s| s.started) else { continue };
+            if side.stills.as_ref().is_none_or(Stills::failed) {
+                continue;
+            }
+            side.search = Some(Search::new(side.player.state.duration));
+            if official.claim.episode.is_none() {
+                let gallery = Rc::new(Gallery::new(ctx, None, vec![official.part()]));
+                start_search(side, gallery, |_| true);
+            }
+        }
+        self.next_season();
+    }
+
+    /// Starts the searches whose season is there, and fetches the next one that isn't.
+    fn next_season(&mut self) {
+        for i in 0..2 {
+            let Episode::Found(official, _) = &self.episodes[i] else { continue };
+            let Some((season, number)) = official.claim.episode else { continue };
+            let Some(side) = &mut self.sides[i] else { continue };
+            if side.search.as_ref().is_none_or(|s| s.gallery.is_some()) {
+                continue;
+            }
+            let wanted = (official.chosen, season);
+            // Of a very long season only the part around the episode was fetched.
+            let known =
+                self.galleries.iter().find(|g| g.season == Some(wanted) && g.parts.iter().any(|p| p.number == number));
+            if let Some(gallery) = known {
+                let claim = official.claim.clone();
+                start_search(side, gallery.clone(), |number| claim.holds(number));
+                continue;
+            }
+            if self.fetching.is_some() {
+                continue;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.fetching = Some((wanted, cancel.clone()));
+            let client = Client::new(&self.settings.tmdb_key);
+            let official = official.clone();
+            let (tx, ctx) = (self.tx.clone(), self.screen.ctx.clone());
+            std::thread::spawn(move || {
+                let mut result = client.season(wanted.0, season, number, &cancel);
+                // TMDB's list can lack an episode that has a page of its own.
+                if let Ok(parts) = &mut result
+                    && !parts.iter().any(|p| p.number == number)
+                {
+                    parts.push(official.part());
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(Message::Season(wanted, result));
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn season_fetched(&mut self, ctx: &egui::Context, season: (u64, u32), result: Result<Vec<Part>, String>) {
+        // An answer that was sent just before it was stopped.
+        if self.fetching.take_if(|f| f.0 == season).is_none() {
+            return;
+        }
+        match result {
+            Ok(parts) => {
+                self.galleries.insert(0, Rc::new(Gallery::new(ctx, Some(season), parts)));
+                self.galleries.truncate(3);
+                self.next_season();
+            }
+            Err(e) => {
+                self.stop_searches();
+                self.message = Some(e);
+            }
+        }
+    }
+
+    fn stop_searches(&mut self) {
+        self.sides.iter_mut().flatten().for_each(stop_search);
+        if let Some((_, cancel)) = self.fetching.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
     fn searching(&self) -> bool {
-        self.sides.iter().flatten().any(|s| s.search.as_ref().is_some_and(|s| !s.finished))
+        self.sides.iter().flatten().any(|s| s.search.as_ref().is_some_and(|s| s.answer.is_none()))
     }
+
+    /// What the search says about each file, taking the sound into account.
+    fn conclusions(&self) -> [Option<Conclusion>; 2] {
+        let of = |i: usize| {
+            let search = self.sides[i].as_ref()?.search.as_ref()?;
+            let Episode::Found(official, _) = &self.episodes[i] else { return None };
+            Some((search, official))
+        };
+        let own = |i: usize| {
+            let (search, official) = of(i)?;
+            Some(match search.answer.as_ref()? {
+                Answer::Right => Conclusion::Right,
+                Answer::Other(part) => Conclusion::Other(search.part(*part)?.number),
+                Answer::Maybe(parts) => Conclusion::Maybe(search.numbers(parts)),
+                Answer::Unknown if official.pictures.is_empty() => Conclusion::NoPictures,
+                Answer::Unknown => Conclusion::Unknown,
+            })
+        };
+        let mut all = [own(0), own(1)];
+        let ([Some(a), Some(b)], Check::Done(Ok(verdict))) = ([of(0), of(1)], &self.check) else { return all };
+        // Only within one season, or for one movie, can the two be compared.
+        let place = |o: &Official| (o.chosen, o.claim.episode.map(|e| e.0));
+        let comparable = place(a.1) == place(b.1);
+        match (verdict, a.0.sure_of(), b.0.sure_of()) {
+            (Verdict::Same(_), Some(x), Some(y)) if !comparable || !x.iter().any(|n| y.contains(n)) => {
+                all = [Some(Conclusion::Conflict), Some(Conclusion::Conflict)];
+            }
+            (Verdict::Different, Some(x), Some(y)) if comparable && x == y => {
+                all = [Some(Conclusion::Conflict), Some(Conclusion::Conflict)];
+            }
+            // What's known about one is true for the other.
+            (Verdict::Same(_), Some(x), None) if all[1].is_some() => {
+                all[1] = Some(Conclusion::LikeOther(comparable && is_right(&x, b.1)));
+            }
+            (Verdict::Same(_), None, Some(y)) if all[0].is_some() => {
+                all[0] = Some(Conclusion::LikeOther(comparable && is_right(&y, a.1)));
+            }
+            _ => {}
+        }
+        all
+    }
+}
+
+/// What a file turned out to be.
+#[derive(Debug, PartialEq)]
+enum Conclusion {
+    Right,
+    /// This episode of the season instead.
+    Other(u32),
+    Maybe(Vec<u32>),
+    /// The other file is known, and this one has the same sound. Whether that makes it right.
+    LikeOther(bool),
+    Unknown,
+    /// TMDB has no pictures of the expected episode, and it's none of the others.
+    NoPictures,
+    /// The sound says something else than the pictures.
+    Conflict,
+}
+
+/// Whether the file with these episodes is what it should be.
+fn is_right(numbers: &[u32], official: &Official) -> bool {
+    official.claim.episode.is_none() || numbers.iter().any(|n| official.claim.holds(*n))
+}
+
+/// The claim to go by: a file's own, unless the other says which episode it is and this one
+/// doesn't.
+fn expected<'a>(own: &'a Claim, other: Option<&'a Claim>) -> Option<&'a Claim> {
+    let clearer = other.filter(|o| o.episode.is_some() && own.episode.is_none() && own.year.is_none());
+    clearer.or(Some(own).filter(|c| !c.title.is_empty())).or(other)
 }
 
 fn stop_search(side: &mut Side) {
@@ -669,10 +965,22 @@ fn stop_search(side: &mut Side) {
     }
 }
 
+fn start_search(side: &mut Side, gallery: Rc<Gallery>, expected: impl Fn(u32) -> bool) {
+    let (Some(search), Some(stills)) = (&mut side.search, &mut side.stills) else { return };
+    search.expected = gallery.parts.iter().map(|p| expected(p.number)).collect();
+    search.frames.resize_with(gallery.looks.len(), || None);
+    if gallery.looks.is_empty() {
+        search.answer = Some(Answer::Unknown);
+    } else {
+        search.asked = ask_through(stills, search.duration, 500.0, Pass::Quick);
+    }
+    search.gallery = Some(gallery);
+}
+
 /// Asks for frames from the whole file: every two seconds, or `most` of them for a long one.
 fn ask_through(stills: &mut Stills<Purpose>, duration: f64, most: f64, pass: Pass) -> usize {
     let step = (duration / most).max(2.0);
-    let count = (duration / step) as usize;
+    let count = ((duration / step) as usize).max(1);
     for i in 0..count {
         stills.ask(Purpose::Search(pass), (i as f64 + 0.5) * step, pass != Pass::Quick);
     }
@@ -680,48 +988,59 @@ fn ask_through(stills: &mut Stills<Purpose>, duration: f64, most: f64, pass: Pas
 }
 
 /// Takes in one frame of the search, and starts the next pass when this one is done.
-fn searched(side: &mut Side, ctx: &egui::Context, looks: &[Look], image: &image::RgbaImage, time: f64, pass: Pass) {
+fn searched(side: &mut Side, ctx: &egui::Context, image: image::RgbaImage, time: f64, pass: Pass) {
     let (Some(search), Some(stills)) = (&mut side.search, &mut side.stills) else { return };
-    if search.pass != pass {
+    let Some(gallery) = search.gallery.clone().filter(|_| search.pass == pass && search.answer.is_none()) else {
         return;
-    }
+    };
     search.done += 1;
-    let look = Look::new(image);
-    let scores = looks.iter().enumerate().map(|(i, l)| (i, l.likeness(&look)));
-    let Some((picture, score)) = scores.max_by(|a, b| a.1.total_cmp(&b.1)) else { return };
-    if search.best.as_ref().is_none_or(|b| score > b.score) {
-        search.best = Some(Best { score, time, picture, texture: texture(ctx, image) });
-    }
-    if pass != Pass::Close {
-        // The best few places, at least five seconds apart.
-        match search.top.iter_mut().find(|t| (t.1 - time).abs() < 5.0) {
-            Some(near) if near.0 < score => *near = (score, time),
-            Some(_) => {}
-            None => search.top.push((score, time)),
+    let look = Look::new(&image);
+    let image = Arc::new(image);
+    let (mut top, mut sure) = (0.0f32, false);
+    for (picture, official) in gallery.looks.iter().enumerate() {
+        let score = official.likeness(&look);
+        search.scores.add(picture, score, time);
+        let frame = &mut search.frames[picture];
+        let (place, question) = (Place { score, time }, gallery.question(&search.expected, search.duration));
+        if frame.as_ref().is_none_or(|(before, _)| question.compare(&place, before).is_gt()) {
+            *frame = Some((place, image.clone()));
         }
-        search.top.sort_by(|a, b| b.0.total_cmp(&a.0));
-        search.top.truncate(4);
+        // Something to look at in the meantime.
+        if score > top && search.best.as_ref().is_none_or(|b| score > b.place.score) {
+            top = score;
+            search.best = Some(Best { place, picture, texture: texture(ctx, &image) });
+        }
+        // Nothing can beat this one by much.
+        sure |= score > 0.985 && search.expected[gallery.owners[picture]];
     }
-    // Nothing can beat this one by much.
-    let sure = score > 0.985;
+    let answer = gallery.question(&search.expected, search.duration).answer(&search.scores);
+    // Only the expected episode can be found early. For another one all the pictures count.
+    let sure = sure && answer == Answer::Right;
     if search.done < search.asked && !sure {
         return;
     }
     stills.forget(|p| matches!(p, Purpose::Search(_)));
     search.done = 0;
     if pass == Pass::Close || sure {
-        search.finished = true;
-    } else if pass == Pass::Quick && !is_found(&search.best) {
+        let evidence = gallery.question(&search.expected, search.duration).evidence(&search.scores, &answer);
+        search.best = evidence.and_then(|(picture, place)| {
+            let (_, image) = search.frames[picture].as_ref()?;
+            Some(Best { place, picture, texture: texture(ctx, image) })
+        });
+        search.frames.clear();
+        search.answer = Some(answer);
+    } else if pass == Pass::Quick && !matches!(answer, Answer::Right | Answer::Other(_)) {
         search.pass = Pass::Thorough;
-        search.asked = ask_through(stills, side.player.state.duration, 1800.0, Pass::Thorough);
+        search.asked = ask_through(stills, search.duration, 1800.0, Pass::Thorough);
     } else {
         search.pass = Pass::Close;
-        for (_, time) in &search.top {
+        let places = gallery.question(&search.expected, search.duration).best_places(&search.scores);
+        for time in &places {
             for i in 0..14 {
                 stills.ask(Purpose::Search(Pass::Close), (time - 1.5 + i as f64 * 0.5).max(0.0), true);
             }
         }
-        search.asked = search.top.len() * 14;
+        search.asked = places.len() * 14;
     }
 }
 
@@ -758,11 +1077,6 @@ fn clock(seconds: f64) -> String {
     } else {
         format!("{sign}{}:{:02}", s / 60, s % 60)
     }
-}
-
-/// Whether the frame found is the official picture.
-fn is_found(best: &Option<Best>) -> bool {
-    best.as_ref().is_some_and(|b| b.score >= picture::FOUND)
 }
 
 impl eframe::App for App {
@@ -814,5 +1128,19 @@ mod tests {
         assert_eq!(clock(3661.2), "1:01:01");
         assert_eq!(clock(-12.0), "-0:12");
         assert_eq!(clock(0.2), "0:00");
+    }
+
+    #[test]
+    fn which_name_counts() {
+        let claim = |name: &str| titles::read(Path::new(name));
+        let (five, six) = (claim("Show S02E05.mkv"), claim("Show S02E06.mkv"));
+        let (movie, unclear) = (claim("A Movie (2010).mkv"), claim("abc123.mkv"));
+        assert_eq!(expected(&six, Some(&five)), Some(&six));
+        assert_eq!(expected(&movie, Some(&five)), Some(&movie));
+        assert_eq!(expected(&unclear, Some(&five)), Some(&five));
+        assert_eq!(expected(&unclear, Some(&movie)), Some(&unclear));
+        assert_eq!(expected(&unclear, None), Some(&unclear));
+        assert_eq!(expected(&Claim::default(), Some(&movie)), Some(&movie));
+        assert_eq!(expected(&Claim::default(), None), None);
     }
 }

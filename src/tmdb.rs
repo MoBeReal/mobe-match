@@ -1,5 +1,6 @@
 //! Asks The Movie Database (themoviedb.org) what an episode or a movie should be.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use image::RgbaImage;
@@ -12,6 +13,10 @@ pub const NOTICE: &str = "This product uses the TMDB API but is not endorsed or 
 pub const KEY_PAGE: &str = "https://www.themoviedb.org/settings/api";
 /// Official pictures fetched for one episode or movie.
 const PICTURES: usize = 5;
+/// The same, for each episode of a whole season.
+const SEASON_PICTURES: usize = 4;
+/// Of a longer season, only the episodes around the expected one are looked at.
+const SEASON_EPISODES: usize = 60;
 
 /// A show or movie whose name fits.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +35,31 @@ pub struct Official {
     pub overview: String,
     pub minutes: Option<u32>,
     pub date: String,
+    pub pictures: Vec<RgbaImage>,
+}
+
+impl Official {
+    /// Whether they are the same episode or movie, however it was looked up.
+    pub fn is_same(&self, other: &Official) -> bool {
+        (self.chosen, self.claim.episode, self.claim.until) == (other.chosen, other.claim.episode, other.claim.until)
+    }
+
+    /// This one alone, to search a file for.
+    pub fn part(&self) -> Part {
+        Part {
+            number: self.claim.episode.map_or(0, |e| e.1),
+            name: self.name.clone(),
+            overview: self.overview.clone(),
+            pictures: self.pictures.clone(),
+        }
+    }
+}
+
+/// One episode of a season, with its pictures.
+pub struct Part {
+    pub number: u32,
+    pub name: String,
+    pub overview: String,
     pub pictures: Vec<RgbaImage>,
 }
 
@@ -128,16 +158,7 @@ impl Client {
 
     fn official(&self, chosen: &Choice, info: &Value, name: &str, date: &str, main: &str, more: &str) -> Official {
         let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
-        let mut paths: Vec<String> = info[main].as_str().map(str::to_owned).into_iter().collect();
-        for picture in info["images"][more].as_array().into_iter().flatten() {
-            // Pictures with a language have a title drawn on them.
-            if picture["iso_639_1"].is_null()
-                && let Some(path) = picture["file_path"].as_str()
-                && !paths.iter().any(|p| p == path)
-            {
-                paths.push(path.to_owned());
-            }
-        }
+        let paths = picture_paths(&info[main], &info["images"][more]);
         Official {
             claim: Claim::default(),
             choices: Vec::new(),
@@ -149,6 +170,52 @@ impl Client {
             // One that can't be fetched is simply not shown.
             pictures: paths.iter().take(PICTURES).filter_map(|p| self.picture(p)).collect(),
         }
+    }
+
+    /// The episodes of a season with their pictures, to find out which one a file is.
+    pub fn season(&self, show: u64, season: u32, around: u32, cancel: &AtomicBool) -> Result<Vec<Part>, String> {
+        let page = format!("/tv/{show}/season/{season}");
+        let info = self.get(&page, &[])?.ok_or_else(|| format!("TMDB has no season {season} of this show."))?;
+        let mut list: Vec<(u32, &Value)> = info["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some((e["episode_number"].as_u64()? as u32, e)))
+            .collect();
+        list.sort_by_key(|(number, _)| number.abs_diff(around));
+        list.truncate(SEASON_EPISODES);
+        list.sort_by_key(|(number, _)| *number);
+
+        let part = |(number, info): (u32, &Value)| {
+            // Without the list there is still the main picture.
+            let images = self.get(&format!("{page}/episode/{number}/images"), &[]).ok().flatten().unwrap_or_default();
+            let paths = picture_paths(&info["still_path"], &images["stills"]);
+            let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
+            Part {
+                number,
+                name: text("name"),
+                overview: text("overview"),
+                pictures: paths.iter().take(SEASON_PICTURES).filter_map(|p| self.picture(p)).collect(),
+            }
+        };
+        // A few at a time: one after the other would take long.
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut parts = Vec::new();
+            while let Some(entry) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                parts.push(part(*entry));
+            }
+            parts
+        };
+        let mut parts: Vec<Part> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..6).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        });
+        parts.sort_by_key(|p| p.number);
+        Ok(parts)
     }
 
     fn picture(&self, path: &str) -> Option<RgbaImage> {
@@ -180,6 +247,21 @@ impl Client {
             Err(_) => Err("TMDB can't be reached. Is there an internet connection?".into()),
         }
     }
+}
+
+/// The main picture first, then the others.
+fn picture_paths(main: &Value, more: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = main.as_str().map(str::to_owned).into_iter().collect();
+    for picture in more.as_array().into_iter().flatten() {
+        // Pictures with a language have a title drawn on them.
+        if picture["iso_639_1"].is_null()
+            && let Some(path) = picture["file_path"].as_str()
+            && !paths.iter().any(|p| p == path)
+        {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -231,6 +313,20 @@ mod tests {
                         {"file_path":"/c.png","iso_639_1":"en"}]}}"#
                             .to_vec(),
                     ),
+                    "/tv/8/season/2" => (
+                        200,
+                        br#"{"episodes":[
+                        {"episode_number":6,"name":"Fuse","overview":"","still_path":"/d.png"},
+                        {"episode_number":5,"name":"Switch","overview":"It goes dark.","still_path":"/a.png"},
+                        {"episode_number":7,"name":"Unaired","overview":"","still_path":null}]}"#
+                            .to_vec(),
+                    ),
+                    "/tv/8/season/2/episode/5/images" => (
+                        200,
+                        br#"{"stills":[{"file_path":"/a.png","iso_639_1":null},
+                        {"file_path":"/b.png","iso_639_1":null}]}"#
+                            .to_vec(),
+                    ),
                     "/search/movie" => {
                         (200, br#"{"results":[{"id":3,"title":"Bulb","release_date":"2010-01-01"}]}"#.to_vec())
                     }
@@ -255,7 +351,7 @@ mod tests {
     fn episodes_movies_and_errors() {
         let address = server();
         let client = |key: &str| Client::with_addresses(key, &address, &address);
-        let claim = |title: &str, year, episode| Claim { title: title.into(), year, episode };
+        let claim = |title: &str, year, episode| Claim { title: title.into(), year, episode, until: None };
 
         for key in ["short", &"long".repeat(20)] {
             let found = client(key).look_up(&claim("the lamp", None, Some((2, 5))), None).unwrap();
@@ -271,5 +367,16 @@ mod tests {
 
         let movie = client("short").look_up(&claim("Bulb", Some(2010), None), None).unwrap();
         assert_eq!((movie.name.as_str(), movie.minutes, movie.pictures.len()), ("Bulb", None, 0));
+    }
+
+    #[test]
+    fn whole_season() {
+        let address = server();
+        let client = Client::with_addresses("short", &address, &address);
+        let parts = client.season(8, 2, 5, &AtomicBool::new(false)).unwrap();
+        // In order, also when a list of pictures is missing or an episode has none.
+        let found: Vec<_> = parts.iter().map(|p| (p.number, p.name.as_str(), p.pictures.len())).collect();
+        assert_eq!(found, [(5, "Switch", 2), (6, "Fuse", 1), (7, "Unaired", 0)]);
+        assert!(client.season(8, 9, 1, &AtomicBool::new(false)).is_err());
     }
 }

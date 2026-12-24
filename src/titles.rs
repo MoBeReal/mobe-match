@@ -10,15 +10,25 @@ pub struct Claim {
     pub year: Option<u32>,
     /// Season and episode. `None` for a movie.
     pub episode: Option<(u32, u32)>,
+    /// The last episode in a file that holds more than one: 2 for `S01E01E02`.
+    pub until: Option<u32>,
 }
 
 impl Claim {
     pub fn label(&self) -> String {
         match (self.episode, self.year) {
-            (Some((s, e)), _) => format!("{} S{s:02}E{e:02}", self.title),
+            (Some((s, e)), _) => {
+                let until = self.until.map(|u| format!("-E{u:02}")).unwrap_or_default();
+                format!("{} S{s:02}E{e:02}{until}", self.title)
+            }
             (None, Some(year)) => format!("{} ({year})", self.title),
             (None, None) => self.title.clone(),
         }
+    }
+
+    /// Whether the name says that this episode is in the file.
+    pub fn holds(&self, number: u32) -> bool {
+        self.episode.is_some_and(|(_, first)| (first..=self.until.unwrap_or(first)).contains(&number))
     }
 }
 
@@ -98,7 +108,7 @@ pub fn read(path: &Path) -> Claim {
                 (title, year) = title_and_year(&words[..end]);
             }
         }
-        return Claim { title, year, episode: Some((season, episode)) };
+        return Claim { title, year, episode: Some((season, episode)), until: last_episode(&words[at], episode) };
     }
     // "05 - Title.mkv" or "Episode 5.mkv" in "Show\Season 2".
     if let (Some(season), Some(show)) = (folders.first().and_then(|f| season_folder(f)), folders.get(1)) {
@@ -109,11 +119,11 @@ pub fn read(path: &Path) -> Claim {
         if let Some(episode) = number.and_then(|w| w.trim_start_matches(['e', 'E']).parse().ok()).filter(|e| *e < 1000)
         {
             let (title, year) = title_and_year(&split(show));
-            return Claim { title, year, episode: Some((season, episode)) };
+            return Claim { title, year, episode: Some((season, episode)), until: None };
         }
     }
     let (title, year) = title_and_year(&words);
-    Claim { title, year, episode: None }
+    Claim { title, year, episode: None, until: None }
 }
 
 /// Splits at spaces, dots, underscores and brackets. Tags in square or curly brackets, such
@@ -167,6 +177,28 @@ fn numbers(word: &str, first: char, second: char) -> Option<(u32, u32)> {
     let (a, rest) = rest.split_once(second)?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     Some((a.parse().ok()?, digits.parse().ok()?))
+}
+
+/// The last episode of `S01E01E02`, `S01E01-E03` or `S01E01-03`, where `first` is 1.
+fn last_episode(word: &str, first: u32) -> Option<u32> {
+    let word = word.to_lowercase();
+    let start = word.char_indices().rev().find(|(i, _)| numbers(&word[*i..], 's', 'e').is_some())?.0;
+    let mut rest = word[start..].split_once('e')?.1.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mut last = first;
+    while let Some(more) = rest.strip_prefix(['-', 'e']) {
+        let more = more.strip_prefix('e').unwrap_or(more);
+        let end = more.find(|c: char| !c.is_ascii_digit()).unwrap_or(more.len());
+        // Not the start of something else, such as "-1080p".
+        if !matches!(more[end..].chars().next(), None | Some('-' | 'e')) {
+            break;
+        }
+        match more[..end].parse() {
+            Ok(number) if number > last && number <= first + 10 => last = number,
+            _ => break,
+        }
+        rest = &more[end..];
+    }
+    (last > first).then_some(last)
 }
 
 fn after(word: &str, letter: char) -> Option<u32> {
@@ -236,5 +268,27 @@ mod tests {
             let claim = read(Path::new(path));
             assert_eq!((claim.title.as_str(), claim.year, claim.episode), (title, year, episode), "{path}");
         }
+    }
+
+    #[test]
+    fn more_than_one_episode() {
+        for (name, until) in [
+            ("Show S01E01E02.mkv", Some(2)),
+            ("Show.S01E01-E03.1080p.mkv", Some(3)),
+            ("Show S01E01-02.mkv", Some(2)),
+            ("Show s01e01e02e03.mkv", Some(3)),
+            ("Show-S01E01-E02.mkv", Some(2)),
+            ("Show S01E01.mkv", None),
+            ("Show S01E01-1080p.mkv", None),
+            ("Show S01E05-GRP.mkv", None),
+            ("Show S01E05-extended.mkv", None),
+            ("Show S01E05-2.mkv", None),
+            ("Show 1x05.mkv", None),
+        ] {
+            assert_eq!(read(Path::new(name)).until, until, "{name}");
+        }
+        let claim = read(Path::new("Show S01E01E02.mkv"));
+        assert_eq!([1, 2, 3].map(|n| claim.holds(n)), [true, true, false]);
+        assert_eq!(claim.label(), "Show S01E01-E02");
     }
 }

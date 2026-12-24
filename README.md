@@ -55,15 +55,20 @@ video are found too. A subtitle file can also be dropped on a video.
   See `src/sound.rs`.
 * **The lengths.** They are shown in orange when they are far apart or far from the official one.
 * **Snapshots.** Six moments of each file, taken at the same places. Click one to go there.
-* **The official episode.** The show, season and episode are read from the file's name and
+* **The official episode.** The show, season and episode are read from each file's name and
   folders and looked up on [TMDB](https://www.themoviedb.org), which gives the title, the
-  story, the length and pictures. ◀ ▶ go through the episodes, and **Change** looks up
-  something else.
-* **Which copy is right.** **Find these pictures in A and B** goes through both files for the
-  frames that look like the official pictures. First only the keyframes, and if that's not
-  enough, a frame every two seconds or so, which can take minutes for a big file on the network.
-  A picture that isn't found is a hint, not proof: some official pictures aren't in the
-  episode at all. The closest frame of each file is shown, so you can judge.
+  story, the length and pictures. If the two names say different things, **A** and **B** switch
+  between them. ◀ ▶ go through the episodes, and **Change** looks up something else.
+* **Which episode a file really is.** **Is it the right one?** works with one file or two. It
+  goes through each file for frames that look like the official pictures of the whole season,
+  and says "A looks right" or, for example, "A looks like S02E07, not S02E05". First only the
+  keyframes, and if that's not enough, a frame every two seconds or so, which can take minutes
+  for a big file on the network. See `src/identify.rs`.
+
+  The answer is a strong hint, not proof. The app says "can't tell" when no picture is found,
+  because some official pictures aren't in the episode at all, and "may be" when pictures of
+  several episodes are found or only at the start or the end, where recaps and previews are.
+  The best frame is shown next to the official picture, so you can judge.
 
 ## The TMDB key
 
@@ -80,6 +85,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 * `src/app.rs` is what the app does and `src/app/view.rs` is what the window shows.
 * `src/mpv.rs` is the bridge to the mpv engine: the players, the still pictures and the sound.
 * `src/sound.rs` compares the sound and `src/picture.rs` compares pictures.
+* `src/identify.rs` decides which episode a file is from the pictures found in it.
 * `src/titles.rs` reads the names and `src/tmdb.rs` asks TMDB.
 * `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Twins and MoBe Bookmarks.
 * `assets/draw_icon.py` draws the icon (`pip install cairocffi`, then
