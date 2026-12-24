@@ -181,9 +181,11 @@ impl App {
     fn height_below(&self) -> f32 {
         let snapshots =
             if self.settings.snapshots { 28.0 + self.shot_size(self.settings.size[0]).y * 2.0 + 10.0 } else { 28.0 };
-        let episode = if self.settings.episode { 172.0 } else { 28.0 };
-        // The slider, the buttons under it and what the checks found.
-        108.0 + snapshots + episode
+        let answers = if self.answers_row() { 34.0 } else { 0.0 };
+        // The answers take their room from the episode, not from the videos.
+        let episode = if self.settings.episode { 172.0 - answers } else { 28.0 };
+        // The slider and the buttons under it, and what the checks found.
+        108.0 + answers + snapshots + episode
     }
 
     fn shot_size(&self, width: f32) -> Vec2 {
@@ -322,8 +324,8 @@ impl App {
 
     /// The name and the facts under a video.
     fn caption(&mut self, ui: &mut Ui, i: usize, rect: Rect) {
-        let official = match &self.episode {
-            Episode::Found(official, ..) => official.minutes,
+        let official = match &self.episodes[i] {
+            Episode::Found(official, _) => official.minutes,
             _ => None,
         };
         let other = self.sides[1 - i].as_ref().filter(|s| s.started).map(|s| s.player.state.duration);
@@ -461,41 +463,76 @@ impl App {
 
     // ----- what the checks found -----
 
+    /// One line about the two files together, and under it one about each that was checked.
     fn findings(&self, ui: &mut Ui) {
-        let (text, bg, fg) = self.finding();
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-        let galley = widgets::truncated(ui, &text, theme::semibold(13.0), fg, width - 20.0);
-        ui.painter().galley(Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, fg);
-        ui.interact(rect, ui.scope_id().with("finding"), Sense::hover()).on_hover_text(text);
+        let answers = self.answers();
+        if !self.answers_row() {
+            // With one file, its own answer is all there is to say.
+            let line = answers.into_iter().flatten().next().unwrap_or_else(|| self.finding().into());
+            line.show(ui, width);
+            return;
+        }
+        Line::from(self.finding()).show(ui, width);
+        if self.conclusions().contains(&Some(Conclusion::Conflict)) {
+            // This is about both.
+            if let Some(line) = answers.into_iter().flatten().next() {
+                line.show(ui, width);
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for line in answers {
+                let half = (width - GAP) / 2.0;
+                match line {
+                    Some(line) => line.show(ui, half),
+                    None => ui.add_space(half + GAP),
+                }
+            }
+        });
+    }
+
+    /// Whether the answers about each file have a row of their own.
+    fn answers_row(&self) -> bool {
+        self.sides.iter().all(Option::is_some) && self.conclusions().iter().any(Option::is_some)
+    }
+
+    /// What the search says about each file.
+    fn answers(&self) -> [Option<Line>; 2] {
+        let conclusions = self.conclusions();
+        std::array::from_fn(|i| {
+            let (Some(conclusion), Episode::Found(official, _)) = (&conclusions[i], &self.episodes[i]) else {
+                return None;
+            };
+            let c = p();
+            let (bg, fg) = match conclusion {
+                Conclusion::Right | Conclusion::LikeOther(true) => (c.success_bg, c.success),
+                Conclusion::Other(_) | Conclusion::LikeOther(false) => (c.danger_bg, c.danger),
+                _ => (c.warning_bg, c.warning),
+            };
+            let name = |number| {
+                let gallery = self.sides[i].as_ref()?.search.as_ref()?.gallery.as_ref()?;
+                gallery.parts.iter().find(|p| p.number == number).map(|p| p.name.clone())
+            };
+            let (text, why) = describe(conclusion, NAMES[i], NAMES[1 - i], &official.claim, &official.name, name);
+            Some(Line { text, why: why.into(), bg, fg })
+        })
     }
 
     fn finding(&self) -> (String, Color32, Color32) {
         let c = p();
         let plain = (c.field_bg, c.text_2);
         let with = |text: String, (bg, fg): (Color32, Color32)| (text, bg, fg);
-        // The official picture says which copy is right, so that comes first.
-        let found = self.sides.each_ref().map(|s| {
-            let search = s.as_ref()?.search.as_ref()?;
-            search.finished.then(|| is_found(&search.best))
-        });
-        if let [Some(a), Some(b)] = found {
-            match (a, b) {
-                (true, true) => {
-                    return with("Both copies contain the official picture.".into(), (c.success_bg, c.success));
-                }
-                (true, false) | (false, true) => {
-                    let (right, wrong) = if a { ("A", "B") } else { ("B", "A") };
-                    let text =
-                        format!("{right} looks right: it contains the official picture. {wrong} doesn't seem to.");
-                    return with(text, (c.success_bg, c.success));
-                }
-                _ => {}
-            }
-        }
         let [Some(a), Some(b)] = &self.sides else {
-            return with("Drop a second file to compare.".into(), plain);
+            let text = if self.searching() {
+                "Looking for the official pictures in this file…"
+            } else if self.can_identify() {
+                "Click \"Is it the right one?\" to check this file, or drop a second one to compare."
+            } else {
+                "Drop a second file to compare."
+            };
+            return with(text.into(), plain);
         };
         if a.player.state.error.is_some() || b.player.state.error.is_some() {
             return with("One of the files can't be played.".into(), (c.warning_bg, c.warning));
@@ -583,10 +620,11 @@ impl App {
                 return;
             }
             self.episode_heading(ui);
-            match &self.episode {
+            let (side, _) = self.shown();
+            match &self.episodes[side] {
                 Episode::Nothing => {
                     ui.label(
-                        RichText::new("The file names don't say what this is. Click Change to type it.")
+                        RichText::new("The file's name doesn't say what this is. Click Change to type it.")
                             .color(p().text_2),
                     );
                 }
@@ -604,18 +642,41 @@ impl App {
         });
     }
 
+    /// Whether there is anything to look for in the files.
+    fn can_identify(&self) -> bool {
+        self.sides.iter().zip(&self.episodes).any(|(side, episode)| {
+            side.as_ref().is_some_and(|s| s.started && s.stills.as_ref().is_some_and(|s| !s.failed()))
+                && match episode {
+                    // The other episodes can have pictures when this one has none.
+                    Episode::Found(official, _) => official.claim.episode.is_some() || !official.pictures.is_empty(),
+                    _ => false,
+                }
+        })
+    }
+
     /// The name of the show, buttons for the episodes around it, and the fields to change it.
     fn episode_heading(&mut self, ui: &mut Ui) {
         let mut next: Option<(Claim, Option<Choice>)> = None;
+        let (side, sides) = self.shown();
+        let differ = self.sides.iter().all(Option::is_some) && sides != [true, true];
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().interact_size.y = 22.0;
             ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-            if let Episode::Found(official, ..) = &self.episode {
+            if differ {
+                // Each file has a name of its own, so there are two official episodes.
+                for (i, name) in NAMES.iter().enumerate() {
+                    if toggle(ui, name, side == i, &format!("What {name} should be, by its name")).clicked() {
+                        self.focus = i;
+                        self.editing = false;
+                    }
+                }
+            }
+            if let Episode::Found(official, ..) = &self.episodes[side] {
                 let current = official.choices.iter().find(|c| c.id == official.chosen);
                 let mut chosen = official.chosen;
                 egui::ComboBox::from_id_salt("show")
-                    .width(200.0)
+                    .width(if differ { 140.0 } else { 200.0 })
                     .truncate()
                     .selected_text(current.map_or("", |c| &c.name))
                     .show_ui(ui, |ui| {
@@ -629,7 +690,7 @@ impl App {
                 }
                 if let Some((season, episode)) = official.claim.episode {
                     let mut step = |episode| {
-                        let claim = Claim { episode: Some((season, episode)), ..official.claim.clone() };
+                        let claim = Claim { episode: Some((season, episode)), until: None, ..official.claim.clone() };
                         next = Some((claim, current.cloned()));
                     };
                     if small_button(ui, "◀", false).on_hover_text("The episode before").clicked() && episode > 1 {
@@ -643,21 +704,28 @@ impl App {
             }
             if small_button(ui, "Change", self.editing).on_hover_text("Look up something else").clicked() {
                 self.editing = !self.editing;
+                let claim = match &self.episodes[side] {
+                    Episode::Found(official, _) => official.claim.clone(),
+                    _ => self.named[side].clone().unwrap_or_default(),
+                };
+                let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+                let (season, episode) = claim.episode.unzip();
+                self.edit = (claim.title, number(claim.year), number(season), number(episode));
             }
-            if let Episode::Found(official, ..) = &self.episode
-                && !official.pictures.is_empty()
-            {
-                if self.searching() {
-                    ui.spinner();
-                    if small_button(ui, "Stop", false).clicked() {
-                        self.sides.iter_mut().flatten().for_each(stop_search);
-                    }
-                } else if small_button(ui, "Find these pictures in A and B", true)
-                    .on_hover_text("Goes through both files for the frames that look most like the official pictures.")
-                    .clicked()
-                {
-                    self.search_pictures();
+            if self.searching() {
+                ui.spinner();
+                if small_button(ui, "Stop", false).clicked() {
+                    self.stop_searches();
                 }
+            } else if self.can_identify()
+                && small_button(ui, "Is it the right one?", true)
+                    .on_hover_text(
+                        "Goes through the files for the official pictures of the season, to see which episode they are.\nThis can take minutes for a big file on the network.",
+                    )
+                    .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.identify(&ctx);
             }
         });
         if self.editing {
@@ -685,6 +753,7 @@ impl App {
                         year: number(year),
                         // Without a season and an episode it's a movie.
                         episode: number(season).zip(number(episode)),
+                        until: None,
                     },
                     None,
                 ));
@@ -692,71 +761,96 @@ impl App {
             }
         }
         if let Some((claim, pick)) = next {
-            self.look_up(claim, pick);
+            self.look_up(sides, claim, pick);
         }
     }
 
     fn official(&mut self, ui: &mut Ui) {
-        let Episode::Found(official, textures, _) = &self.episode else { return };
+        let (side, shown) = self.shown();
+        let Episode::Found(official, textures) = &self.episodes[side] else { return };
         let mut go = None;
         let size = Vec2::new(144.0, 81.0);
-        // The official picture that was found, or else the first one.
-        let best = self.sides.iter().flatten().filter_map(|s| s.search.as_ref()?.best.as_ref());
-        let shown = best.max_by(|a, b| a.score.total_cmp(&b.score)).map_or(0, |b| b.picture);
-        let searched = self.sides.iter().flatten().any(|s| s.search.is_some());
-        ui.horizontal_top(|ui| {
-            if let Some(picture) = textures.get(shown) {
-                thumbnail(ui, Some(picture), size, Some(("Official", p().accent)));
-            }
-            if searched {
-                for (i, side) in self.sides.iter().enumerate() {
-                    let Some(search) = side.as_ref().and_then(|s| s.search.as_ref()) else { continue };
-                    let (label, color) = match &search.best {
-                        _ if !search.finished => {
-                            let done = search.done as f32 / search.asked.max(1) as f32 * 100.0;
-                            let pass = match search.pass {
-                                Pass::Quick => "quick look",
-                                Pass::Thorough => "thorough look",
-                                Pass::Close => "nearly done",
-                            };
-                            (format!("{}: {pass}, {done:.0}%", NAMES[i]), p().text_2)
-                        }
-                        Some(b) if b.score >= picture::FOUND => {
-                            (format!("{}: found at {}", NAMES[i], clock(b.time)), p().success)
-                        }
-                        Some(b) => {
-                            (format!("{}: closest, {:.0}% alike", NAMES[i], b.score.max(0.0) * 100.0), p().warning)
-                        }
-                        None => (format!("{}: nothing", NAMES[i]), p().warning),
-                    };
-                    let texture = search.best.as_ref().map(|b| &b.texture);
-                    if thumbnail(ui, texture, size, Some((&label, color)))
-                        .on_hover_text("Click to go there in both files")
-                        .clicked()
-                        && let Some(best) = &search.best
-                    {
-                        go = Some(if i == 0 { best.time } else { self.link.to_a(best.time) });
-                    }
+        let searches: Vec<(usize, &Search)> =
+            (0..2).filter(|i| shown[*i]).filter_map(|i| Some((i, self.sides[i].as_ref()?.search.as_ref()?))).collect();
+        if searches.is_empty() {
+            ui.horizontal_top(|ui| {
+                if let Some(picture) = textures.first() {
+                    thumbnail(ui, Some(picture), size, Some(("Official", p().accent)));
                 }
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                episode_name(ui, official);
-                if !searched {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    episode_name(ui, official);
                     ui.add(egui::Label::new(RichText::new(&official.overview).size(12.5).color(p().text)).wrap());
-                }
+                });
             });
-        });
-        if searched {
-            ui.add(egui::Label::new(RichText::new(&official.overview).size(12.5).color(p().text)).wrap());
-        } else if textures.len() > 1 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                for picture in &textures[1..] {
-                    thumbnail(ui, Some(picture), size * 0.75, None);
-                }
-            });
+            if textures.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for picture in &textures[1..] {
+                        thumbnail(ui, Some(picture), size * 0.75, None);
+                    }
+                });
+            }
+            return;
         }
+
+        // Each file's best frame, next to the official picture it looks like.
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (n, (i, search)) in searches.iter().enumerate() {
+                let picture = |s: &Search| Some((s.gallery.as_ref()?.clone(), s.best.as_ref()?.picture));
+                let own = picture(search);
+                // The same one isn't shown twice.
+                let before = n > 0 && {
+                    let first = picture(searches[0].1);
+                    first.zip(own.clone()).is_some_and(|(a, b)| Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
+                };
+                if !before {
+                    let label = match &own {
+                        Some((gallery, picture)) => match gallery.season {
+                            Some((_, season)) => {
+                                let number = gallery.parts[gallery.owners[*picture]].number;
+                                format!("Official S{season:02}E{number:02}")
+                            }
+                            None => "Official".into(),
+                        },
+                        None => "Official".into(),
+                    };
+                    let texture = own.as_ref().map(|(g, picture)| &g.textures[*picture]).or(textures.first());
+                    thumbnail(ui, texture, size, Some((&label, p().accent)));
+                }
+                let (label, color) = progress(search);
+                let label = format!("{}: {label}", NAMES[*i]);
+                let texture = search.best.as_ref().map(|b| &b.texture);
+                if thumbnail(ui, texture, size, Some((&label, color)))
+                    .on_hover_text("Click to go there in both files")
+                    .clicked()
+                    && let Some(best) = &search.best
+                {
+                    go = Some(if *i == 0 { best.place.time } else { self.link.to_a(best.place.time) });
+                }
+            }
+        });
+        // What another episode is about, to compare with what's in the file.
+        let mut told = None;
+        for (i, search) in &searches {
+            if let Some(Answer::Other(part)) = &search.answer
+                && told != Some(*part)
+                && let (Some(gallery), Some(found)) = (&search.gallery, search.part(*part))
+            {
+                told = Some(*part);
+                let season = gallery.season.map_or(0, |s| s.1);
+                let title = format!("{} looks like S{season:02}E{:02}: {}", NAMES[*i], found.number, found.name);
+                ui.add(egui::Label::new(RichText::new(title).font(theme::semibold(13.0))).wrap());
+                ui.add(egui::Label::new(RichText::new(&found.overview).size(12.5).color(p().text)).wrap());
+            }
+        }
+        if told.is_some() {
+            ui.label(RichText::new("By its name it should be:").size(12.0).color(p().text_2));
+        }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        episode_name(ui, official);
+        ui.add(egui::Label::new(RichText::new(&official.overview).size(12.5).color(p().text)).wrap());
         if let Some(time) = go {
             self.go(time, true);
         }
@@ -771,7 +865,6 @@ impl App {
             .stroke(Stroke::new(1.0, p().border))
             .corner_radius(12.0)
             .inner_margin(Margin::same(14));
-        let old_key = self.settings.tmdb_key.clone();
         let modal = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.spacing_mut().item_spacing.y = 5.0;
@@ -805,19 +898,119 @@ impl App {
         if modal.should_close() {
             self.show_settings = false;
         }
-        let key_changed = old_key != self.settings.tmdb_key;
-        if (key_changed || !self.show_settings)
-            && !self.settings.tmdb_key.trim().is_empty()
-            && !self.show_settings
-            && !matches!(self.episode, Episode::Found(..) | Episode::Loading)
-            && let Some(claim) = self.claim()
-        {
-            self.look_up(claim, None);
+        // A new key: everything that hasn't been found yet is looked up again.
+        let found = self.episodes.iter().any(|e| matches!(e, Episode::Found(..) | Episode::Loading));
+        if !self.show_settings && !found && !self.settings.tmdb_key.trim().is_empty() {
+            self.named = [None, None];
+            self.look_up_names();
         }
     }
 }
 
 // ----- pieces -----
+
+/// How far a search is, or the frame it ended with.
+fn progress(search: &Search) -> (String, Color32) {
+    let Some(_) = &search.gallery else { return ("getting the pictures…".into(), p().text_2) };
+    if search.answer.is_none() {
+        let done = search.done as f32 / search.asked.max(1) as f32 * 100.0;
+        let pass = match search.pass {
+            Pass::Quick => "quick look",
+            Pass::Thorough => "thorough look",
+            Pass::Close => "nearly done",
+        };
+        return (format!("{pass}, {done:.0}%"), p().text_2);
+    }
+    match &search.best {
+        Some(b) if b.place.score >= identify::FOUND => (format!("found at {}", clock(b.place.time)), p().success),
+        Some(b) => (format!("closest, {:.0}% alike", b.place.score.max(0.0) * 100.0), p().warning),
+        None => ("nothing".into(), p().warning),
+    }
+}
+
+/// What a file turned out to be, and why. `name` gives the names of the season's episodes.
+fn describe(
+    conclusion: &Conclusion,
+    file: &str,
+    other: &str,
+    claim: &Claim,
+    title: &str,
+    name: impl Fn(u32) -> Option<String>,
+) -> (String, &'static str) {
+    let season = claim.episode.map(|e| e.0);
+    let code = |number: u32| format!("S{:02}E{number:02}", season.unwrap_or(0));
+    let expected = match claim.episode {
+        Some((_, number)) => claim.until.map_or_else(|| code(number), |until| format!("{}-E{until:02}", code(number))),
+        None => format!("\"{title}\""),
+    };
+    let none = "None of the season's official pictures were found in it. That happens, because some official pictures aren't in the episode at all.";
+    match conclusion {
+        Conclusion::Right => {
+            (format!("{file} looks right: it has a picture of {expected}."), "An official picture was found in it.")
+        }
+        Conclusion::Other(number) => {
+            let name = name(*number).filter(|n| !n.is_empty()).map(|n| format!(": \"{n}\"")).unwrap_or_default();
+            let text = format!("{file} looks like {}, not {expected}{name}", code(*number));
+            (text, "An official picture of that episode was found in it.")
+        }
+        Conclusion::Maybe(numbers) if season.is_none() || numbers.is_empty() => {
+            (format!("{file} may be {expected}."), "The match isn't certain.")
+        }
+        Conclusion::Maybe(numbers) => {
+            let mut numbers = numbers.clone();
+            numbers.sort();
+            let list = numbers.iter().map(|n| code(*n)).collect::<Vec<_>>().join(" or ");
+            let why = "Pictures were found, but they don't prove it: they look only partly alike, are in more than one episode, or are at the start or the end, where recaps and previews are.";
+            (format!("{file} may be {list}."), why)
+        }
+        Conclusion::LikeOther(true) => {
+            (format!("{file} looks right: same sound as {other}."), "The other file was recognized by its pictures.")
+        }
+        Conclusion::LikeOther(false) => (
+            format!("{file} isn't {expected}: same sound as {other}."),
+            "The other file was recognized by its pictures.",
+        ),
+        Conclusion::Unknown if season.is_some() => (format!("Can't tell which episode {file} is."), none),
+        Conclusion::Unknown => (
+            format!("Can't tell if {file} is {expected}."),
+            "No official picture was found in it. That happens, because some official pictures aren't in the movie at all.",
+        ),
+        Conclusion::NoPictures => (
+            format!("Can't tell if {file} is {expected}."),
+            "TMDB has no usable pictures of this episode, and those of the other episodes weren't found.",
+        ),
+        Conclusion::Conflict => (
+            "The pictures and the sound disagree. Compare A and B by eye.".into(),
+            "One check says that these are the same episode and the other says that they aren't.",
+        ),
+    }
+}
+
+/// A coloured line that says what a check found.
+struct Line {
+    text: String,
+    /// More about it, for when the mouse is over it.
+    why: String,
+    bg: Color32,
+    fg: Color32,
+}
+
+impl From<(String, Color32, Color32)> for Line {
+    fn from((text, bg, fg): (String, Color32, Color32)) -> Self {
+        Self { text, why: String::new(), bg, fg }
+    }
+}
+
+impl Line {
+    fn show(self, ui: &mut Ui, width: f32) {
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(7), self.bg);
+        let galley = widgets::truncated(ui, &self.text, theme::semibold(13.0), self.fg, width - 20.0);
+        ui.painter().galley(Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, self.fg);
+        let more = if self.why.is_empty() { self.text } else { format!("{}\n{}", self.text, self.why) };
+        response.on_hover_text(more);
+    }
+}
 
 fn episode_name(ui: &mut Ui, official: &Official) {
     ui.add(egui::Label::new(RichText::new(&official.name).font(theme::semibold(14.0))).wrap());
@@ -1025,5 +1218,19 @@ mod tests {
         assert_eq!(size(2 * 1024 * 1024 * 1024), "2.0 GB");
         let track = crate::mpv::Track { lang: "eng".into(), external: true, ..Default::default() };
         assert_eq!(subtitle_name(&track), "English (file)");
+    }
+
+    #[test]
+    fn conclusions_in_words() {
+        let claim = crate::titles::read(std::path::Path::new("Show S02E05.mkv"));
+        let say = |c: Conclusion| describe(&c, "A", "B", &claim, "Switch", |n| (n == 7).then(|| "Fuse".into())).0;
+        assert_eq!(say(Conclusion::Right), "A looks right: it has a picture of S02E05.");
+        assert_eq!(say(Conclusion::Other(7)), "A looks like S02E07, not S02E05: \"Fuse\"");
+        assert_eq!(say(Conclusion::Other(8)), "A looks like S02E08, not S02E05");
+        assert_eq!(say(Conclusion::Maybe(vec![7, 5])), "A may be S02E05 or S02E07.");
+        assert_eq!(say(Conclusion::LikeOther(true)), "A looks right: same sound as B.");
+        let movie = crate::titles::read(std::path::Path::new("Bulb (2010).mkv"));
+        let text = describe(&Conclusion::Right, "B", "A", &movie, "Bulb", |_| None);
+        assert_eq!(text.0, "B looks right: it has a picture of \"Bulb\".");
     }
 }

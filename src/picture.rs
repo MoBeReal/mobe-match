@@ -1,15 +1,18 @@
 //! Tells how much two pictures look alike, to find an official picture of an episode in a file.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use image::{GrayImage, RgbaImage, imageops};
 
 const WIDTH: u32 = 32;
 const HEIGHT: u32 = 18;
-/// From this score on, a frame shows the same moment as the official picture.
-pub const FOUND: f32 = 0.93;
 
 /// A picture made ready to be compared: grey, without black bars.
 pub struct Look {
     grey: GrayImage,
+    /// The parts made so far. A picture is compared with many others, nearly all of one shape.
+    parts: RefCell<Vec<(f32, Rc<[f32]>)>>,
 }
 
 impl Look {
@@ -26,7 +29,7 @@ impl Look {
         // Bars come in equal pairs.
         let (tall, wide) = (top.min(bottom), left.min(right));
         let grey = imageops::crop_imm(&grey, wide, tall, w - 2 * wide, h - 2 * tall).to_image();
-        Self { grey }
+        Self { grey, parts: RefCell::default() }
     }
 
     fn shape(&self) -> f32 {
@@ -34,7 +37,23 @@ impl Look {
     }
 
     /// The middle part with the given width-to-height ratio, shrunk.
-    fn part(&self, shape: f32) -> Vec<f32> {
+    fn part(&self, shape: f32) -> Rc<[f32]> {
+        // Hardly different shapes give the same part.
+        let shape = (shape * 50.0).round().max(1.0) / 50.0;
+        let mut parts = self.parts.borrow_mut();
+        if let Some((_, part)) = parts.iter().find(|p| p.0 == shape) {
+            return part.clone();
+        }
+        // Dark scenes, where the bars can't be told, have all kinds of shapes.
+        if parts.len() >= 16 {
+            parts.clear();
+        }
+        let part = self.make_part(shape);
+        parts.push((shape, part.clone()));
+        part
+    }
+
+    fn make_part(&self, shape: f32) -> Rc<[f32]> {
         let (w, h) = self.grey.dimensions();
         let (cw, ch) = if self.shape() > shape {
             ((h as f32 * shape).round() as u32, h)
