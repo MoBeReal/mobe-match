@@ -1,0 +1,65 @@
+# Builds and tests the app on Windows for every push. When a version tag such
+# as v0.4.0 is pushed, it also publishes a GitHub release with the app
+# attached.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to publish releases
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match version $version in Cargo.toml"
+          }
+
+      - name: Get the mpv engine
+        shell: pwsh
+        run: ./get-mpv.ps1
+
+      - name: Put the .exe and the engine in a zip file
+        shell: pwsh
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          $files = 'target/release/mobe-match.exe', 'libmpv-2.dll', 'README.md', 'LICENSE'
+          Compress-Archive $files "MoBeMatch-$name-windows-x64.zip"
+
+      # Every build can be downloaded from the run's page for 30 days.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoBeMatch-windows-x64
+          path: MoBeMatch-*-windows-x64.zip
+          retention-days: 30
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MoBeMatch-${{ github.ref_name }}-windows-x64.zip
+          generate_release_notes: true

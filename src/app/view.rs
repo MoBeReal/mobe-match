@@ -1,0 +1,1029 @@
+//! What the window shows, from top to bottom: the buttons, the two videos, the slider, what
+//! the checks found, the snapshots, and what TMDB says about the episode.
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+};
+
+use super::*;
+use crate::theme::p;
+use crate::{APP_NAME, system, tmdb, widgets};
+
+const WHITE: Color32 = Color32::WHITE;
+const WHOLE: Rect = Rect { min: Pos2::ZERO, max: Pos2::new(1.0, 1.0) };
+const GAP: f32 = 8.0;
+
+impl App {
+    pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
+        if self.empty() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let popup = egui::Popup::is_any_open(ctx);
+        if pressed(Key::Escape) && !popup {
+            if self.show_settings {
+                self.show_settings = false;
+            } else {
+                self.reset(ctx);
+            }
+            return;
+        }
+        for (key, seconds) in [
+            (Key::ArrowLeft, -5.0),
+            (Key::ArrowRight, 5.0),
+            (Key::ArrowUp, 60.0),
+            (Key::ArrowDown, -60.0),
+            (Key::PageUp, -300.0),
+            (Key::PageDown, 300.0),
+        ] {
+            if pressed(key) && !popup {
+                let seconds: f64 = if shift { seconds / 5.0 } else { seconds };
+                self.go(self.now + seconds, false);
+            }
+        }
+        if pressed(Key::Comma) {
+            self.go(self.now - 1.0 / 24.0, true);
+        }
+        if pressed(Key::Period) {
+            self.go(self.now + 1.0 / 24.0, true);
+        }
+        if pressed(Key::Space) {
+            self.set_playing(!self.playing);
+        }
+        if pressed(Key::S) {
+            self.toggle_subtitles();
+        }
+    }
+
+    fn toggle_subtitles(&mut self) {
+        self.settings.subtitles = !self.settings.subtitles;
+        for side in self.sides.iter().flatten() {
+            side.player.show_subtitles(self.settings.subtitles);
+        }
+    }
+
+    pub(super) fn view(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("bar")
+            .frame(Frame::new().fill(p().sidebar_bg).inner_margin(Margin::symmetric(8, 5)))
+            .show(ui, |ui| self.bar(ui));
+        egui::CentralPanel::default().frame(Frame::new().fill(p().app_bg).inner_margin(10.0)).show(ui, |ui| {
+            if let Err(problem) = &self.lib {
+                engine_missing(ui, problem);
+                return;
+            }
+            if !self.empty() {
+                let size = ui.ctx().content_rect().size();
+                if size.x > EMPTY_SIZE[0] + 20.0 && size.y > EMPTY_SIZE[1] + 20.0 {
+                    self.settings.size = size.into();
+                }
+            }
+            self.content(ui, frame);
+        });
+        self.settings_window(&ctx);
+    }
+
+    /// The buttons at the top.
+    fn bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let on = self.settings.on_top;
+            let hint = if on { "Stays on top of other windows" } else { "Doesn't stay on top of other windows" };
+            if toggle(ui, "📌", on, hint).clicked() {
+                self.settings.on_top = !on;
+            }
+            if !self.empty() {
+                if toggle(ui, "Subtitles", self.settings.subtitles, "Show or hide the subtitles (S)").clicked() {
+                    self.toggle_subtitles();
+                }
+                ui.label(RichText::new("Sound").size(12.0).color(p().text_2));
+                for (value, label) in [(Some(0), "A"), (Some(1), "B"), (None, "Off")] {
+                    let hint = value.map_or("No sound".into(), |v| format!("Hear {}", NAMES[v]));
+                    if toggle(ui, label, self.settings.sound == value, &hint).clicked() {
+                        self.settings.sound = value;
+                        for (i, side) in self.sides.iter().enumerate() {
+                            if let Some(side) = side {
+                                side.player.set_muted(value != Some(i));
+                            }
+                        }
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle(ui, "⚙", self.show_settings, "Settings").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+                if self.empty() {
+                    return;
+                }
+                if small_button(ui, "Reset", true).on_hover_text("Close both files and start again (Esc)").clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.reset(&ctx);
+                }
+            });
+        });
+    }
+
+    fn content(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let area = ui.available_rect_before_wrap();
+        let empty = self.empty();
+        // What's below the videos keeps its height; the videos take the rest.
+        let below = if empty { 0.0 } else { self.height_below() };
+        let message = if self.message.is_some() { 24.0 } else { 0.0 };
+        let caption = if empty { 0.0 } else { 72.0 };
+        let width = (area.width() - GAP) / 2.0;
+        let height = (area.height() - below - message - caption).max(90.0);
+        let height = if empty { height } else { height.min(width * 0.75) };
+
+        let ctx = ui.ctx().clone();
+        let boxes = [0, 1].map(|i| {
+            Rect::from_min_size(area.min + Vec2::new(i as f32 * (width + GAP), 0.0), Vec2::new(width, height))
+        });
+        // The whole column counts as the side a file is dropped on.
+        let half = area.left() + width + GAP / 2.0;
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
+        let mouse = system::mouse(&ctx).filter(|m| ctx.content_rect().contains(*m));
+        let on = mouse.map(|m| usize::from(m.x > half));
+        if hovering > 0 {
+            ctx.request_repaint(); // the mouse has to be asked where it is
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            self.take_files(&ctx, dropped, on);
+            ctx.request_repaint();
+        }
+
+        for (i, area) in boxes.into_iter().enumerate() {
+            let target = hovering > 1 || (hovering == 1 && on == Some(i));
+            if self.sides[i].is_some() {
+                self.video(ui, frame, i, area, target);
+                let below = Rect::from_min_size(area.left_bottom(), Vec2::new(width, caption));
+                self.caption(ui, i, below);
+            } else {
+                self.drop_box(ui, i, area, target, empty);
+            }
+        }
+        ui.advance_cursor_after_rect(Rect::from_min_size(area.min, Vec2::new(area.width(), height + caption)));
+
+        if let Some(message) = &self.message {
+            ui.label(RichText::new(message).size(12.5).color(p().warning));
+        }
+        if !empty {
+            self.timeline(ui);
+            self.findings(ui);
+            self.snapshots(ui);
+            self.episode_panel(ui);
+        }
+    }
+
+    fn height_below(&self) -> f32 {
+        let snapshots =
+            if self.settings.snapshots { 28.0 + self.shot_size(self.settings.size[0]).y * 2.0 + 10.0 } else { 28.0 };
+        let episode = if self.settings.episode { 172.0 } else { 28.0 };
+        // The slider, the buttons under it and what the checks found.
+        108.0 + snapshots + episode
+    }
+
+    fn shot_size(&self, width: f32) -> Vec2 {
+        let w = ((width - 20.0 - 18.0 - 5.0 * SHOTS as f32) / SHOTS as f32).clamp(40.0, 150.0);
+        Vec2::new(w, w * 9.0 / 16.0)
+    }
+
+    // ----- the videos -----
+
+    fn drop_box(&mut self, ui: &mut Ui, i: usize, rect: Rect, target: bool, empty: bool) {
+        let response = ui
+            .interact(rect, ui.scope_id().with(("drop", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let lit = target || response.hovered();
+        let painter = ui.painter();
+        let fill = if target { p().accent_bg } else { p().sidebar_bg };
+        let line = if lit { p().accent } else { p().border };
+        painter.rect(rect, CornerRadius::same(12), fill, Stroke::new(1.5, line), StrokeKind::Inside);
+        let middle = rect.center();
+        painter.text(
+            middle - Vec2::new(0.0, 22.0),
+            Align2::CENTER_CENTER,
+            NAMES[i],
+            theme::semibold(34.0),
+            if lit { p().accent } else { p().text_3 },
+        );
+        painter.text(
+            middle + Vec2::new(0.0, 14.0),
+            Align2::CENTER_CENTER,
+            "Drop a video here",
+            FontId::proportional(14.0),
+            p().text,
+        );
+        let hint = if empty { "or both at once, or click" } else { "or click to choose" };
+        painter.text(
+            middle + Vec2::new(0.0, 34.0),
+            Align2::CENTER_CENTER,
+            hint,
+            FontId::proportional(12.0),
+            p().text_2,
+        );
+        if response.clicked() {
+            self.choose_file(ui.ctx(), i);
+        }
+    }
+
+    /// The file dialog has a thread of its own, so the window stays alive.
+    fn choose_file(&self, ctx: &egui::Context, side: usize) {
+        let (chosen, ctx) = (self.chosen.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let dialog =
+                rfd::FileDialog::new().set_title(format!("Video {}", NAMES[side])).add_filter("Videos", VIDEOS);
+            if let Some(path) = dialog.pick_file() {
+                chosen.lock().unwrap().push((side, path));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn video(&mut self, ui: &mut Ui, frame: &mut eframe::Frame, i: usize, rect: Rect, target: bool) {
+        let scale = ui.ctx().pixels_per_point();
+        // Drawn twice as large and then shrunk, which is smoother. Not when it's large already.
+        let finer = if rect.width() * scale < 1000.0 { 2.0 } else { 1.0 };
+        let pixels = [rect.width(), rect.height()].map(|s| (s * scale * finer).round() as u32);
+        if self.targets[i].is_none() {
+            match Target::new(&self.screen.gl, pixels) {
+                Ok(target) => {
+                    let id = frame.register_native_glow_texture(target.texture);
+                    self.targets[i] = Some((target, id));
+                }
+                Err(e) => self.message = Some(e),
+            }
+        }
+        let place = self.place(i);
+        let (Some(side), Some((surface, id))) = (&mut self.sides[i], &mut self.targets[i]) else { return };
+        let resized = surface.size != pixels;
+        surface.resize(pixels);
+        side.player.draw(surface, resized);
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+        let state = &side.player.state;
+        let middle = |text: &str| {
+            let color = Color32::from_gray(210);
+            let text = painter.layout(text.to_owned(), FontId::proportional(13.0), color, rect.width() - 24.0);
+            painter.galley(rect.center() - text.size() / 2.0, text, color);
+        };
+        if let Some(error) = &state.error {
+            middle(&format!("This file can't be played: {error}"));
+        } else if !state.ready {
+            middle("Opening…");
+        } else if !side.player.has_video() {
+            middle("There is no video in this file.");
+        } else {
+            painter.image(*id, rect, WHOLE, WHITE);
+            let outside = if place < -0.05 {
+                Some("Hasn't started yet")
+            } else if place > state.duration + 0.05 {
+                Some("Already over")
+            } else {
+                None
+            };
+            if let Some(text) = outside {
+                painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(190));
+                middle(text);
+            }
+        }
+        // Which one it is, in the corner.
+        let badge = Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::splat(20.0));
+        painter.rect_filled(badge, CornerRadius::same(5), Color32::from_black_alpha(170));
+        painter.text(badge.center(), Align2::CENTER_CENTER, NAMES[i], theme::semibold(13.0), WHITE);
+        if side.player.busy() && state.ready && state.error.is_none() {
+            // A slow seek, over the network say.
+            painter.circle_filled(rect.right_top() + Vec2::new(-12.0, 12.0), 4.0, p().accent);
+        }
+        if target {
+            painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(150));
+            painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(3.0, p().accent), StrokeKind::Inside);
+            middle(&format!("Replace {}", NAMES[i]));
+        }
+
+        let response = ui.interact(rect, ui.scope_id().with(("video", i)), Sense::click());
+        if response.clicked() {
+            self.set_playing(!self.playing);
+        }
+        if response.hovered() {
+            // With Shift, Windows turns the wheel into sideways scrolling.
+            let (wheel, shift) = ui.input(|i| (wheel(i), i.modifiers.shift));
+            if wheel != 0.0 && shift {
+                self.shift(i, -wheel * 0.5);
+            } else if wheel != 0.0 {
+                self.go(self.now - wheel * 5.0, false);
+            }
+        }
+    }
+
+    /// The name and the facts under a video.
+    fn caption(&mut self, ui: &mut Ui, i: usize, rect: Rect) {
+        let official = match &self.episode {
+            Episode::Found(official, ..) => official.minutes,
+            _ => None,
+        };
+        let other = self.sides[1 - i].as_ref().filter(|s| s.started).map(|s| s.player.state.duration);
+        let place = self.place(i);
+        let Some(side) = &mut self.sides[i] else { return };
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(0.0, 4.0))));
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 1.0);
+        let name = widgets::truncated(&ui, &side.name, theme::semibold(13.0), p().text, rect.width() - 4.0);
+        ui.label(name).on_hover_text(side.path.display().to_string());
+
+        let mut picked = false;
+        let state = &side.player.state;
+        ui.horizontal(|ui| {
+            let small = |text: String, color| egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate();
+            if !side.started {
+                return;
+            }
+            // Very different lengths are the quickest sign of a wrong file.
+            let far = other.is_some_and(|o| (o - state.duration).abs() > (o.max(state.duration) * 0.08).max(90.0));
+            let odd = odd_length(state.duration, official);
+            let mut length = ui.add(small(clock(state.duration), if far || odd { p().warning } else { p().text_2 }));
+            if far {
+                length = length.on_hover_text("The two files have very different lengths.");
+            }
+            if odd {
+                length.on_hover_text(format!("The official length is {} min.", official.unwrap_or(0)));
+            }
+            ui.add(small(format!("·  {}", facts(side)), p().text_2)).on_hover_text(all_facts(side));
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
+            ui.label(RichText::new(clock(place.clamp(0.0, side.player.state.duration))).size(12.0).color(p().text))
+                .on_hover_text(format!("Where {} is", NAMES[i]));
+            if small_button(ui, "Folder", false).on_hover_text("Show the file in its folder").clicked() {
+                system::show_in_folder(&side.path);
+            }
+            let tracks: Vec<(i64, String)> = subtitles(side).map(|t| (t.id, subtitle_name(t))).collect();
+            let shown = side.subtitle.and_then(|id| tracks.iter().find(|t| t.0 == id));
+            let label = if tracks.is_empty() { "No subtitles" } else { shown.map_or("Subtitles: none", |t| &t.1) };
+            if tracks.is_empty() {
+                ui.label(RichText::new(label).size(12.0).color(p().text_3));
+            } else {
+                let mut choice = side.subtitle;
+                egui::ComboBox::from_id_salt(("subtitles", i))
+                    .width((ui.available_width() - 8.0).min(180.0))
+                    .truncate()
+                    .selected_text(RichText::new(label).size(12.0))
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &tracks {
+                            ui.selectable_value(&mut choice, Some(*id), name);
+                        }
+                    });
+                if choice != side.subtitle {
+                    side.subtitle = choice;
+                    side.player.choose("sid", choice);
+                    picked = true;
+                }
+            }
+        });
+        // Choosing a track also turns the subtitles on, for both files.
+        if picked && !self.settings.subtitles {
+            self.toggle_subtitles();
+        }
+    }
+
+    // ----- time -----
+
+    fn timeline(&mut self, ui: &mut Ui) {
+        ui.add_space(2.0);
+        let (from, to) = self.range();
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click_and_drag());
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 14.0, 5.0));
+        let x = |time: f64| track.left() + track.width() * ((time - from) / (to - from)) as f32;
+        let painter = ui.painter();
+        painter.rect_filled(track, CornerRadius::same(3), p().border);
+        // What both files have.
+        if let [Some(a), Some(b)] = &self.sides {
+            let start = self.link.to_a(0.0).max(0.0);
+            let end = self.link.to_a(b.player.state.duration).min(a.player.state.duration);
+            if end > start {
+                let both = Rect::from_x_y_ranges(x(start)..=x(end), track.y_range());
+                painter.rect_filled(both, CornerRadius::same(3), widgets::blend(p().border, p().accent, 0.35));
+            }
+        }
+        painter.rect_filled(track.with_max_x(x(self.now)), CornerRadius::same(3), p().accent);
+        painter.circle_filled(Pos2::new(x(self.now), track.center().y), 7.0, p().accent);
+        let time_at = |pos: Pos2| from + ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * (to - from);
+        if let Some(pos) = response.interact_pointer_pos()
+            && (response.dragged() || response.clicked())
+        {
+            self.go(time_at(pos), false);
+        } else if let Some(pos) = response.hover_pos() {
+            response.show_tooltip_text(clock(time_at(pos)));
+        }
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let label = if self.playing { "⏸" } else { "▶" };
+            if small_button(ui, label, true).on_hover_text("Play or pause both (Space)").clicked() {
+                self.set_playing(!self.playing);
+            }
+            for (label, seconds) in [("−1 min", -60.0), ("−5 s", -5.0), ("+5 s", 5.0), ("+1 min", 60.0)] {
+                if small_button(ui, label, false).clicked() {
+                    self.go(self.now + seconds, false);
+                }
+            }
+            if self.sides.iter().all(Option::is_some) {
+                ui.add_space(10.0);
+                let offset = self.link.offset;
+                let label = if offset.abs() < 0.05 { "Move B".to_owned() } else { format!("B {offset:+.1} s") };
+                ui.label(RichText::new(label).size(12.0).color(p().text_2)).on_hover_text(
+                    "If the copies don't start at the same moment, move B until the pictures agree.\nThe slider then keeps them together. Shift + wheel over a video does the same.",
+                );
+                for (label, seconds) in [("−1", -1.0), ("−0.1", -0.1), ("+0.1", 0.1), ("+1", 1.0)] {
+                    if small_button(ui, label, false).clicked() {
+                        self.shift(1, seconds);
+                    }
+                }
+                if let Some(link) = self.suggested_link()
+                    && small_button(ui, "Align", true).on_hover_text("Line them up by their sound").clicked()
+                {
+                    self.set_link(link);
+                }
+            }
+        });
+        if ui.rect_contains_pointer(rect) {
+            let wheel = ui.input(wheel);
+            if wheel != 0.0 {
+                self.go(self.now - wheel * 5.0, false);
+            }
+        }
+    }
+
+    // ----- what the checks found -----
+
+    fn findings(&self, ui: &mut Ui) {
+        let (text, bg, fg) = self.finding();
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        let galley = widgets::truncated(ui, &text, theme::semibold(13.0), fg, width - 20.0);
+        ui.painter().galley(Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+        ui.interact(rect, ui.scope_id().with("finding"), Sense::hover()).on_hover_text(text);
+    }
+
+    fn finding(&self) -> (String, Color32, Color32) {
+        let c = p();
+        let plain = (c.field_bg, c.text_2);
+        let with = |text: String, (bg, fg): (Color32, Color32)| (text, bg, fg);
+        // The official picture says which copy is right, so that comes first.
+        let found = self.sides.each_ref().map(|s| {
+            let search = s.as_ref()?.search.as_ref()?;
+            search.finished.then(|| is_found(&search.best))
+        });
+        if let [Some(a), Some(b)] = found {
+            match (a, b) {
+                (true, true) => {
+                    return with("Both copies contain the official picture.".into(), (c.success_bg, c.success));
+                }
+                (true, false) | (false, true) => {
+                    let (right, wrong) = if a { ("A", "B") } else { ("B", "A") };
+                    let text =
+                        format!("{right} looks right: it contains the official picture. {wrong} doesn't seem to.");
+                    return with(text, (c.success_bg, c.success));
+                }
+                _ => {}
+            }
+        }
+        let [Some(a), Some(b)] = &self.sides else {
+            return with("Drop a second file to compare.".into(), plain);
+        };
+        if a.player.state.error.is_some() || b.player.state.error.is_some() {
+            return with("One of the files can't be played.".into(), (c.warning_bg, c.warning));
+        }
+        let names = match (a.claim.episode, b.claim.episode) {
+            (Some(x), Some(y)) if x != y => {
+                format!(" By name, A is S{:02}E{:02} and B is S{:02}E{:02}.", x.0, x.1, y.0, y.1)
+            }
+            _ => String::new(),
+        };
+        match &self.check {
+            Check::Waiting => with("Opening the files…".into(), plain),
+            Check::Running => with("Comparing the sound…".into(), plain),
+            Check::Done(Err(e)) => with(format!("The sound couldn't be compared: {e}"), plain),
+            Check::Done(Ok(Verdict::Same(link))) => {
+                let start = match link.offset {
+                    o if o.abs() < 0.5 => String::new(),
+                    o if o > 0.0 => format!(", B starts {o:.0} s later"),
+                    o => format!(", A starts {:.0} s later", -o),
+                };
+                let speed = if link.rate == 1.0 { "" } else { ", at another speed" };
+                with(format!("Same video: the sound matches{start}{speed}.{names}"), (c.success_bg, c.success))
+            }
+            Check::Done(Ok(Verdict::Different)) => {
+                with(format!("Different videos: the sound doesn't match.{names}"), (c.danger_bg, c.danger))
+            }
+            Check::Done(Ok(Verdict::ProbablyDifferent)) => {
+                let text = "Probably different videos: the sound doesn't match, unless one is in another language.";
+                with(format!("{text}{names}"), (c.warning_bg, c.warning))
+            }
+            Check::Done(Ok(Verdict::Unsure(why))) => {
+                with(format!("Can't tell from the sound: {why}.{names}"), (c.warning_bg, c.warning))
+            }
+        }
+    }
+
+    fn snapshots(&mut self, ui: &mut Ui) {
+        if section(ui, "Snapshots", self.settings.snapshots) {
+            self.settings.snapshots = !self.settings.snapshots;
+        }
+        if !self.settings.snapshots {
+            return;
+        }
+        let times = self.shot_times();
+        let size = self.shot_size(ui.ctx().content_rect().width());
+        let mut go = None;
+        ui.spacing_mut().item_spacing.y = 5.0;
+        for (name, side) in NAMES.iter().zip(&self.sides) {
+            let Some(side) = side else { continue };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (letter, _) = ui.allocate_exact_size(Vec2::new(12.0, size.y), Sense::hover());
+                ui.painter().text(letter.center(), Align2::CENTER_CENTER, name, theme::semibold(12.0), p().text_2);
+                for (time, shot) in times.iter().zip(&side.shots) {
+                    if thumbnail(ui, shot.as_ref(), size, None).on_hover_text(clock(*time)).clicked() {
+                        go = Some(*time);
+                    }
+                }
+            });
+        }
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if let Some(time) = go {
+            self.go(time, true);
+        }
+    }
+
+    // ----- the official episode -----
+
+    fn episode_panel(&mut self, ui: &mut Ui) {
+        if section(ui, "Official episode or movie", self.settings.episode) {
+            self.settings.episode = !self.settings.episode;
+        }
+        if !self.settings.episode {
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if self.settings.tmdb_key.trim().is_empty() {
+                ui.label(
+                    RichText::new("Add a free TMDB key to see the official title, story and pictures here.")
+                        .color(p().text_2),
+                );
+                if small_button(ui, "Add the key…", true).clicked() {
+                    self.show_settings = true;
+                }
+                return;
+            }
+            self.episode_heading(ui);
+            match &self.episode {
+                Episode::Nothing => {
+                    ui.label(
+                        RichText::new("The file names don't say what this is. Click Change to type it.")
+                            .color(p().text_2),
+                    );
+                }
+                Episode::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Asking TMDB…").color(p().text_2));
+                    });
+                }
+                Episode::Failed(problem) => {
+                    ui.label(RichText::new(problem).color(p().warning));
+                }
+                Episode::Found(..) => self.official(ui),
+            }
+        });
+    }
+
+    /// The name of the show, buttons for the episodes around it, and the fields to change it.
+    fn episode_heading(&mut self, ui: &mut Ui) {
+        let mut next: Option<(Claim, Option<Choice>)> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+            if let Episode::Found(official, ..) = &self.episode {
+                let current = official.choices.iter().find(|c| c.id == official.chosen);
+                let mut chosen = official.chosen;
+                egui::ComboBox::from_id_salt("show")
+                    .width(200.0)
+                    .truncate()
+                    .selected_text(current.map_or("", |c| &c.name))
+                    .show_ui(ui, |ui| {
+                        for choice in &official.choices {
+                            ui.selectable_value(&mut chosen, choice.id, &choice.name);
+                        }
+                    });
+                if chosen != official.chosen {
+                    let pick = official.choices.iter().find(|c| c.id == chosen).cloned();
+                    next = Some((official.claim.clone(), pick));
+                }
+                if let Some((season, episode)) = official.claim.episode {
+                    let mut step = |episode| {
+                        let claim = Claim { episode: Some((season, episode)), ..official.claim.clone() };
+                        next = Some((claim, current.cloned()));
+                    };
+                    if small_button(ui, "◀", false).on_hover_text("The episode before").clicked() && episode > 1 {
+                        step(episode - 1);
+                    }
+                    ui.label(RichText::new(format!("S{season:02}E{episode:02}")).font(theme::semibold(13.0)));
+                    if small_button(ui, "▶", false).on_hover_text("The next episode").clicked() {
+                        step(episode + 1);
+                    }
+                }
+            }
+            if small_button(ui, "Change", self.editing).on_hover_text("Look up something else").clicked() {
+                self.editing = !self.editing;
+            }
+            if let Episode::Found(official, ..) = &self.episode
+                && !official.pictures.is_empty()
+            {
+                if self.searching() {
+                    ui.spinner();
+                    if small_button(ui, "Stop", false).clicked() {
+                        self.sides.iter_mut().flatten().for_each(stop_search);
+                    }
+                } else if small_button(ui, "Find these pictures in A and B", true)
+                    .on_hover_text("Goes through both files for the frames that look most like the official pictures.")
+                    .clicked()
+                {
+                    self.search_pictures();
+                }
+            }
+        });
+        if self.editing {
+            let mut enter = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (title, year, season, episode) = &mut self.edit;
+                for (value, hint, width) in [
+                    (title, "Show or movie", 190.0),
+                    (year, "Year", 44.0),
+                    (season, "Season", 48.0),
+                    (episode, "Episode", 52.0),
+                ] {
+                    let field = widgets::text_field(ui, value, hint, width);
+                    enter |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                }
+                enter |= small_button(ui, "Look up", true).clicked();
+            });
+            if enter {
+                let (title, year, season, episode) = &self.edit;
+                let number = |text: &str| text.trim().parse::<u32>().ok();
+                next = Some((
+                    Claim {
+                        title: title.trim().to_owned(),
+                        year: number(year),
+                        // Without a season and an episode it's a movie.
+                        episode: number(season).zip(number(episode)),
+                    },
+                    None,
+                ));
+                self.editing = false;
+            }
+        }
+        if let Some((claim, pick)) = next {
+            self.look_up(claim, pick);
+        }
+    }
+
+    fn official(&mut self, ui: &mut Ui) {
+        let Episode::Found(official, textures, _) = &self.episode else { return };
+        let mut go = None;
+        let size = Vec2::new(144.0, 81.0);
+        // The official picture that was found, or else the first one.
+        let best = self.sides.iter().flatten().filter_map(|s| s.search.as_ref()?.best.as_ref());
+        let shown = best.max_by(|a, b| a.score.total_cmp(&b.score)).map_or(0, |b| b.picture);
+        let searched = self.sides.iter().flatten().any(|s| s.search.is_some());
+        ui.horizontal_top(|ui| {
+            if let Some(picture) = textures.get(shown) {
+                thumbnail(ui, Some(picture), size, Some(("Official", p().accent)));
+            }
+            if searched {
+                for (i, side) in self.sides.iter().enumerate() {
+                    let Some(search) = side.as_ref().and_then(|s| s.search.as_ref()) else { continue };
+                    let (label, color) = match &search.best {
+                        _ if !search.finished => {
+                            let done = search.done as f32 / search.asked.max(1) as f32 * 100.0;
+                            let pass = match search.pass {
+                                Pass::Quick => "quick look",
+                                Pass::Thorough => "thorough look",
+                                Pass::Close => "nearly done",
+                            };
+                            (format!("{}: {pass}, {done:.0}%", NAMES[i]), p().text_2)
+                        }
+                        Some(b) if b.score >= picture::FOUND => {
+                            (format!("{}: found at {}", NAMES[i], clock(b.time)), p().success)
+                        }
+                        Some(b) => {
+                            (format!("{}: closest, {:.0}% alike", NAMES[i], b.score.max(0.0) * 100.0), p().warning)
+                        }
+                        None => (format!("{}: nothing", NAMES[i]), p().warning),
+                    };
+                    let texture = search.best.as_ref().map(|b| &b.texture);
+                    if thumbnail(ui, texture, size, Some((&label, color)))
+                        .on_hover_text("Click to go there in both files")
+                        .clicked()
+                        && let Some(best) = &search.best
+                    {
+                        go = Some(if i == 0 { best.time } else { self.link.to_a(best.time) });
+                    }
+                }
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                episode_name(ui, official);
+                if !searched {
+                    ui.add(egui::Label::new(RichText::new(&official.overview).size(12.5).color(p().text)).wrap());
+                }
+            });
+        });
+        if searched {
+            ui.add(egui::Label::new(RichText::new(&official.overview).size(12.5).color(p().text)).wrap());
+        } else if textures.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for picture in &textures[1..] {
+                    thumbnail(ui, Some(picture), size * 0.75, None);
+                }
+            });
+        }
+        if let Some(time) = go {
+            self.go(time, true);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let frame = Frame::new()
+            .fill(p().app_bg)
+            .stroke(Stroke::new(1.0, p().border))
+            .corner_radius(12.0)
+            .inner_margin(Margin::same(14));
+        let old_key = self.settings.tmdb_key.clone();
+        let modal = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TMDB key").font(theme::semibold(14.0)));
+                ui.hyperlink_to("Get one, it's free", tmdb::KEY_PAGE);
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.tmdb_key)
+                    .password(true)
+                    .hint_text("API Read Access Token, or API Key")
+                    .desired_width(380.0)
+                    .margin(Margin::symmetric(10, 6)),
+            );
+            ui.label(
+                RichText::new("Kept in the app's settings file on this computer, and sent only to TMDB.")
+                    .size(12.0)
+                    .color(p().text_2),
+            );
+            ui.horizontal(|ui| {
+                if widgets::ghost_button(ui, self.settings.theme.label()).clicked() {
+                    self.settings.theme = self.settings.theme.next();
+                }
+                if widgets::primary_button(ui, "Done").clicked() {
+                    self.show_settings = false;
+                }
+            });
+            let about = format!("{APP_NAME} {}. Plays videos with mpv. {}", env!("CARGO_PKG_VERSION"), tmdb::NOTICE);
+            ui.label(RichText::new(about).size(11.0).color(p().text_3));
+        });
+        if modal.should_close() {
+            self.show_settings = false;
+        }
+        let key_changed = old_key != self.settings.tmdb_key;
+        if (key_changed || !self.show_settings)
+            && !self.settings.tmdb_key.trim().is_empty()
+            && !self.show_settings
+            && !matches!(self.episode, Episode::Found(..) | Episode::Loading)
+            && let Some(claim) = self.claim()
+        {
+            self.look_up(claim, None);
+        }
+    }
+}
+
+// ----- pieces -----
+
+fn episode_name(ui: &mut Ui, official: &Official) {
+    ui.add(egui::Label::new(RichText::new(&official.name).font(theme::semibold(14.0))).wrap());
+    let mut line = Vec::new();
+    line.extend(official.minutes.map(|m| format!("{m} min")));
+    if !official.date.is_empty() {
+        line.push(official.date.clone());
+    }
+    ui.add(egui::Label::new(RichText::new(line.join("  ·  ")).size(12.0).color(p().text_2)).wrap());
+}
+
+fn engine_missing(ui: &mut Ui, problem: &str) {
+    ui.label(RichText::new("The video engine is missing").font(theme::semibold(16.0)));
+    ui.label(RichText::new(problem).color(p().warning));
+    ui.label("In the mobe-match folder, right-click get-mpv.ps1 and choose \"Run with PowerShell\". Then start the app again.");
+}
+
+/// Notches of the mouse wheel, up being positive.
+fn wheel(input: &egui::InputState) -> f64 {
+    let sum: f32 = input
+        .raw
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                let delta = delta.x + delta.y;
+                Some(match unit {
+                    egui::MouseWheelUnit::Point => delta / 50.0,
+                    _ => delta,
+                })
+            }
+            _ => None,
+        })
+        .sum();
+    sum as f64
+}
+
+/// A small text button. `strong` ones are in the accent colour.
+fn small_button(ui: &mut Ui, text: &str, strong: bool) -> egui::Response {
+    let (bg, fg) = if strong { (p().accent_bg, p().accent_text) } else { (p().field_bg, p().text) };
+    let galley = widgets::text_galley(ui, text, FontId::proportional(12.5), fg);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x + 14.0, 24.0), Sense::click());
+    let bg = if response.hovered() { widgets::blend(bg, p().accent, 0.18) } else { bg };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn toggle(ui: &mut Ui, text: &str, on: bool, hint: &str) -> egui::Response {
+    small_button(ui, text, on).on_hover_text(hint)
+}
+
+/// A heading that opens and closes what's under it. True when clicked.
+fn section(ui: &mut Ui, title: &str, open: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+    let color = if response.hovered() { p().text } else { p().text_2 };
+    let middle = Pos2::new(rect.left() + 6.0, rect.center().y);
+    let arrow = if open {
+        [Vec2::new(-4.0, -2.0), Vec2::new(4.0, -2.0), Vec2::new(0.0, 3.0)]
+    } else {
+        [Vec2::new(-2.0, -4.0), Vec2::new(-2.0, 4.0), Vec2::new(3.0, 0.0)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(arrow.map(|v| middle + v).to_vec(), color, Stroke::NONE));
+    ui.painter().text(
+        rect.left_center() + Vec2::new(16.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::semibold(12.5),
+        color,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn thumbnail(
+    ui: &mut Ui,
+    texture: Option<&TextureHandle>,
+    size: Vec2,
+    label: Option<(&str, Color32)>,
+) -> egui::Response {
+    let extra = if label.is_some() { 17.0 } else { 0.0 };
+    let (whole, response) = ui.allocate_exact_size(size + Vec2::new(0.0, extra), Sense::click());
+    let rect = Rect::from_min_size(whole.min, size);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), if texture.is_some() { Color32::BLACK } else { p().field_bg });
+    if let Some(texture) = texture {
+        let [w, h] = texture.resolution().map(|s| s as f32);
+        let scale = (size.x / w).min(size.y / h);
+        painter.image(texture.id(), Rect::from_center_size(rect.center(), Vec2::new(w, h) * scale), WHOLE, WHITE);
+    }
+    if response.hovered() {
+        painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.5, p().accent), StrokeKind::Inside);
+    }
+    if let Some((label, color)) = label {
+        let galley = widgets::truncated(ui, label, FontId::proportional(11.5), color, size.x);
+        ui.painter().galley(rect.left_bottom() + Vec2::new(0.0, 2.0), galley, color);
+    }
+    response
+}
+
+/// `1080p · HEVC · 2.1 GB`
+fn facts(side: &Side) -> String {
+    let mut parts = Vec::new();
+    if let Some(video) = side.player.state.tracks.iter().find(|t| t.kind == "video" && !t.cover) {
+        parts.push(resolution(video.size));
+        parts.push(codec(&video.codec));
+        if side.player.state.hdr {
+            parts.push("HDR".into());
+        }
+    }
+    parts.push(size(side.bytes));
+    parts.join("  ·  ")
+}
+
+/// Everything, for when the mouse is over the line.
+fn all_facts(side: &Side) -> String {
+    let mut lines = vec![facts(side)];
+    let mut list = |kind: &str, title: &str| {
+        let names: Vec<String> = side
+            .player
+            .state
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| {
+                let language = sound::language_name(&t.lang);
+                let language = if language.is_empty() { "unknown language".to_owned() } else { language };
+                let channels = match t.channels {
+                    0 => String::new(),
+                    6 => " 5.1".into(),
+                    8 => " 7.1".into(),
+                    1 => " mono".into(),
+                    2 => " stereo".into(),
+                    n => format!(" {n} channels"),
+                };
+                format!("{language} ({}{channels})", codec(&t.codec))
+            })
+            .collect();
+        if !names.is_empty() {
+            lines.push(format!("{title}: {}", names.join(", ")));
+        }
+    };
+    list("audio", "Sound");
+    list("sub", "Subtitles");
+    lines.push(side.path.display().to_string());
+    lines.join("\n")
+}
+
+/// `1080p` and the like. Wide movies have fewer lines than their format says, so the width counts.
+fn resolution([w, h]: [i64; 2]) -> String {
+    match (w, h) {
+        (0, _) | (_, 0) => "?".into(),
+        _ if w > 3000 || h > 1700 => "4K".into(),
+        _ if w > 2100 || h > 1200 => "1440p".into(),
+        _ if w > 1500 || h > 800 => "1080p".into(),
+        _ if w > 1100 || h > 620 => "720p".into(),
+        _ => format!("{h}p"),
+    }
+}
+
+fn codec(name: &str) -> String {
+    match name {
+        "h264" => "H.264".into(),
+        "hevc" => "HEVC".into(),
+        "mpeg2video" => "MPEG-2".into(),
+        "mpeg4" | "msmpeg4v3" => "MPEG-4".into(),
+        "subrip" => "SRT".into(),
+        "hdmv_pgs_subtitle" => "PGS".into(),
+        "dvd_subtitle" => "VobSub".into(),
+        other => other.to_uppercase(),
+    }
+}
+
+fn size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1000.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
+}
+
+fn subtitle_name(track: &crate::mpv::Track) -> String {
+    let mut name = sound::language_name(&track.lang);
+    // mpv uses the file's name as the title of a subtitle file.
+    let useful = !track.external || name.is_empty();
+    if useful && !track.title.is_empty() && !track.title.eq_ignore_ascii_case(&name) {
+        name = if name.is_empty() { track.title.clone() } else { format!("{name}, {}", track.title) };
+    }
+    if name.is_empty() {
+        name = format!("Track {}", track.id);
+    }
+    if track.forced {
+        name.push_str(" (forced)");
+    }
+    if track.external { format!("{name} (file)") } else { name }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptions() {
+        assert_eq!(resolution([1920, 800]), "1080p");
+        assert_eq!(resolution([3840, 1600]), "4K");
+        assert_eq!(resolution([1280, 536]), "720p");
+        assert_eq!(resolution([720, 480]), "480p");
+        assert_eq!(size(2 * 1024 * 1024 * 1024), "2.0 GB");
+        let track = crate::mpv::Track { lang: "eng".into(), external: true, ..Default::default() };
+        assert_eq!(subtitle_name(&track), "English (file)");
+    }
+}

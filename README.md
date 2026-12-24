@@ -1,0 +1,94 @@
+# MoBe Match
+
+A small Windows app, written in Rust, that puts two video files side by side to see whether
+they are the same episode or movie, and which one is right. Made for sorting out wrongly
+named downloads in a Plex library.
+
+The two files can have any format, resolution and length. The app only reads them: it never
+changes, moves or deletes a file.
+
+## Build and run (Windows)
+
+1. Once: right-click `get-mpv.ps1` and choose **Run with PowerShell**. It downloads the mpv
+   video engine, `libmpv-2.dll`, into this folder.
+2. ```
+   cargo run --release
+   ```
+
+The program is written to `target\release\mobe-match.exe`. To use it somewhere else, copy
+`libmpv-2.dll` next to it. `mobe-match.exe "A.mkv" "B.mkv"` opens two files right away.
+
+Close the app before you build it again, or Windows won't let the program be replaced.
+
+## How to use it
+
+Drop two files on the window at once, or one on each side. Files on the network work too.
+Drop a file on a side that's in use to replace it. **Reset** (or Esc) closes both files, so
+that they can be moved or replaced, and starts again.
+
+| | |
+|---|---|
+| Slider, mouse wheel, arrow keys | Move both videos |
+| Shift + wheel over a video, or **Move B** | Move one video against the other, if they start at different moments |
+| **Align** | Line them up again by their sound |
+| Click a video, or Space | Play or pause both |
+| **Sound** A, B, Off | Which one you hear |
+| **Subtitles**, or S | Subtitles on or off. The list under each video chooses which ones |
+| Pin | Whether the window stays on top of other windows |
+
+| Key | |
+|---|---|
+| ← → | 5 seconds (1 with Shift) |
+| ↑ ↓ | 1 minute forward or back |
+| Page Up, Page Down | 5 minutes back or forward |
+| , . | One frame |
+
+Subtitles come from the video itself or from files next to it with the same name, also with
+a language: `Name.srt`, `Name.en.srt`. Files in a `Subs` or `Subtitles` folder next to the
+video are found too. A subtitle file can also be dropped on a video.
+
+## What the app finds out by itself
+
+* **The sound.** Short pieces of A are looked up in B. This works across formats, volumes and
+  resolutions, and also tells how many seconds later one copy starts, so the slider keeps
+  them together. It needs the same language in both files; the app says so when it can't tell.
+  See `src/sound.rs`.
+* **The lengths.** They are shown in orange when they are far apart or far from the official one.
+* **Snapshots.** Six moments of each file, taken at the same places. Click one to go there.
+* **The official episode.** The show, season and episode are read from the file's name and
+  folders and looked up on [TMDB](https://www.themoviedb.org), which gives the title, the
+  story, the length and pictures. ◀ ▶ go through the episodes, and **Change** looks up
+  something else.
+* **Which copy is right.** **Find these pictures in A and B** goes through both files for the
+  frames that look like the official pictures. First only the keyframes, and if that's not
+  enough, a frame every two seconds or so, which can take minutes for a big file on the network.
+  A picture that isn't found is a hint, not proof: some official pictures aren't in the
+  episode at all. The closest frame of each file is shown, so you can judge.
+
+## The TMDB key
+
+TMDB is free for personal use but asks for a key. Make an account on themoviedb.org, ask for
+an API key under Settings → API, and paste the "API Read Access Token" (or the shorter "API
+Key") in the app's settings (⚙). It is kept in the app's settings file,
+`%APPDATA%\MoBe Match\data\app.ron`, unencrypted, and is only sent to TMDB. Only the title,
+year, season and episode are sent along, never the files.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## Code
+
+* `src/app.rs` is what the app does and `src/app/view.rs` is what the window shows.
+* `src/mpv.rs` is the bridge to the mpv engine: the players, the still pictures and the sound.
+* `src/sound.rs` compares the sound and `src/picture.rs` compares pictures.
+* `src/titles.rs` reads the names and `src/tmdb.rs` asks TMDB.
+* `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Twins and MoBe Bookmarks.
+* `assets/draw_icon.py` draws the icon (`pip install cairocffi`, then
+  `python assets/draw_icon.py assets`).
+
+`cargo test` runs the tests. `.github/workflows/build.yml` builds and tests the app on
+Windows for every push, and publishes a release when a tag such as `v0.1.0` is pushed.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The mpv engine is a separate file under the LGPL, from
+[mpv-winbuild](https://github.com/zhongfly/mpv-winbuild).
