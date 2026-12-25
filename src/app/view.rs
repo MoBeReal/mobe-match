@@ -8,6 +8,7 @@ use eframe::egui::{
 
 use super::*;
 use crate::theme::p;
+use crate::update::State;
 use crate::{APP_NAME, system, tmdb, widgets};
 
 const WHITE: Color32 = Color32::WHITE;
@@ -115,12 +116,22 @@ impl App {
                 if toggle(ui, "⚙", self.show_settings, "Settings").clicked() {
                     self.show_settings = !self.show_settings;
                 }
-                if self.empty() {
-                    return;
-                }
-                if small_button(ui, "Reset", true).on_hover_text("Close both files and start again (Esc)").clicked() {
+                if !self.empty()
+                    && small_button(ui, "Reset", true).on_hover_text("Close both files and start again (Esc)").clicked()
+                {
                     let ctx = ui.ctx().clone();
                     self.reset(&ctx);
+                }
+                // Left of the others, so that they don't move when it appears.
+                if let Some(State::Ready(version)) = self.updater.as_ref().map(Updater::state) {
+                    let hint = format!(
+                        "Version {version} is installed. Click to restart the app with it now, with the same files. \
+                         Otherwise it's used the next time you start the app."
+                    );
+                    if small_button(ui, "Update", true).on_hover_text(hint).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.restart(&ctx);
+                    }
                 }
             });
         });
@@ -909,10 +920,11 @@ impl App {
                     .margin(Margin::symmetric(10, 6)),
             );
             ui.label(
-                RichText::new("Kept in the app's settings file on this computer, and sent only to TMDB.")
+                RichText::new("Kept in the app's settings on this computer, sent only to TMDB.")
                     .size(12.0)
                     .color(p().text_2),
             );
+            self.update_settings(ui);
             ui.horizontal(|ui| {
                 if widgets::ghost_button(ui, self.settings.theme.label()).clicked() {
                     self.settings.theme = self.settings.theme.next();
@@ -933,6 +945,29 @@ impl App {
             self.named = [None, None];
             self.look_up_names();
         }
+    }
+
+    fn update_settings(&mut self, ui: &mut Ui) {
+        let Some(updater) = &self.updater else { return };
+        let state = updater.state();
+        // On one line, because the window is small without files.
+        ui.horizontal(|ui| {
+            widgets::checkbox(ui, &mut self.settings.auto_update, "Update automatically");
+            let busy = matches!(state, State::Checking | State::Downloading(_) | State::Ready(_));
+            if !busy && small_button(ui, "Check now", false).clicked() {
+                updater.start(ui.ctx());
+            }
+            let (text, color) = match state {
+                State::Idle => return,
+                State::Checking => ("Checking…".into(), p().text_2),
+                State::Newest => ("Up to date".into(), p().text_2),
+                State::Downloading(version) => (format!("Downloading version {version}…"), p().text_2),
+                State::Ready(version) => (format!("{version} starts next time"), p().text_2),
+                State::Failed(problem) => (problem, p().warning),
+            };
+            let label = egui::Label::new(RichText::new(&text).size(12.0).color(color)).truncate();
+            ui.add(label).on_hover_text(text);
+        });
     }
 }
 

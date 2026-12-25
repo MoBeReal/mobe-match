@@ -20,6 +20,7 @@ use crate::sound::{self, Link, Verdict};
 use crate::theme::{self, ThemeChoice};
 use crate::titles::{self, Claim};
 use crate::tmdb::{Choice, Client, Official, Part};
+use crate::update::{Restart, Updater};
 
 /// The window without files.
 pub const EMPTY_SIZE: [f32; 2] = [480.0, 250.0];
@@ -48,6 +49,8 @@ struct Settings {
     episode: bool,
     theme: ThemeChoice,
     tmdb_key: String,
+    /// Look for a new version when the app starts, and install it.
+    auto_update: bool,
     /// The size of the window with files open.
     size: [f32; 2],
 }
@@ -62,6 +65,7 @@ impl Default for Settings {
             episode: true,
             theme: ThemeChoice::System,
             tmdb_key: String::new(),
+            auto_update: true,
             size: LOADED_SIZE,
         }
     }
@@ -279,13 +283,29 @@ pub struct App {
     started: bool,
     message: Option<String>,
     show_settings: bool,
+    /// `None` if the app can't tell where its own file is.
+    updater: Option<Updater>,
+    restart: Restart,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        files: Vec<PathBuf>,
+        updater: Option<Updater>,
+        restart: Restart,
+    ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        let settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         std::thread::spawn(mpv::clean_up);
+        if let Some(updater) = &updater {
+            updater.clean_up();
+            // Builds made while working on the app stay what they are.
+            if settings.auto_update && (cfg!(not(debug_assertions)) || std::env::var_os("MOBE_MATCH_UPDATES").is_some())
+            {
+                updater.start(&cc.egui_ctx);
+            }
+        }
         let (tx, rx) = channel();
         let screen = Screen {
             gl: cc.gl.clone().expect("the window is drawn with OpenGL"),
@@ -327,6 +347,8 @@ impl App {
             started: false,
             message: None,
             show_settings: false,
+            updater,
+            restart,
         }
     }
 
@@ -444,6 +466,15 @@ impl App {
         self.stop_searches();
         self.editing = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(EMPTY_SIZE.into()));
+    }
+
+    /// Closes the app and starts the new version with the same files.
+    fn restart(&mut self, ctx: &egui::Context) {
+        let Some(updater) = &self.updater else { return };
+        // A single file always opens as A.
+        let files = self.sides.iter().flatten().map(|s| s.path.clone()).collect();
+        self.restart.ask(updater.program(), files);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     // ----- time -----
