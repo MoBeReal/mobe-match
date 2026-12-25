@@ -31,7 +31,8 @@ updated.
    ```
 
 The program is written to `target\release\mobe-match.exe`. To use it somewhere else, copy
-`libmpv-2.dll` next to it. `mobe-match.exe "A.mkv" "B.mkv"` opens two files right away.
+`libmpv-2.dll` next to it. `mobe-match.exe "A.mkv" "B.mkv"` opens two files right away, or
+two folders.
 
 Close the app before you build it again, or Windows won't let the program be replaced.
 
@@ -40,6 +41,9 @@ Close the app before you build it again, or Windows won't let the program be rep
 Drop two files on the window at once, or one on each side. Files on the network work too.
 Drop a file on a side that's in use to replace it. **Reset** (or Esc) closes both files, so
 that they can be moved or replaced, and starts again.
+
+To go through a season that you have twice, drop two folders instead, or click **Choose a
+folder** on both sides. See [Two folders](#two-folders).
 
 | | |
 |---|---|
@@ -57,10 +61,25 @@ that they can be moved or replaced, and starts again.
 | ↑ ↓ | 1 minute forward or back |
 | Page Up, Page Down | 5 minutes back or forward |
 | , . | One frame |
+| N, P | The next or the previous episode of two folders |
 
 Subtitles come from the video itself or from files next to it with the same name, also with
 a language: `Name.srt`, `Name.en.srt`. Files in a `Subs` or `Subtitles` folder next to the
 video are found too. A subtitle file can also be dropped on a video.
+
+## Two folders
+
+With a folder on each side, the app pairs the videos by the episode in their names, such as
+`S01E01` or a date, and opens the first pair. **Previous** and **Next** go through the
+episodes, and the list between them goes straight to one.
+
+* Only episodes that are in both folders are opened. The others are counted as "skipped"; put
+  the mouse on that to see which ones.
+* Folders inside the two are searched too, up to three deep. Samples are left out.
+* The show's title may be written differently. It only counts when a folder has several shows.
+* A double episode is paired with each of its halves, and an episode that a folder has twice
+  comes up twice.
+* Another file dropped on one side takes the place of that one, and **Next** goes on from there.
 
 ## What the app finds out by itself
 
@@ -120,6 +139,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 * `src/sound.rs` compares the sound of the two files and `src/compare.rs` their pictures.
 * `src/picture.rs` tells how much two pictures look alike.
 * `src/identify.rs` decides which episode a file is from the pictures found in it.
+* `src/folders.rs` pairs the episodes of two folders.
 * `src/titles.rs` reads the names and `src/tmdb.rs` asks TMDB.
 * `src/update.rs` looks for new versions and installs them.
 * `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Twins and MoBe Bookmarks.
