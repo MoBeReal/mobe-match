@@ -11,6 +11,7 @@ pub mod system;
 pub mod theme;
 pub mod titles;
 pub mod tmdb;
+pub mod update;
 pub mod widgets;
 
 pub const APP_NAME: &str = "MoBe Match";

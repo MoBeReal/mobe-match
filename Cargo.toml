@@ -1,6 +1,6 @@
 [package]
 name = "mobe-match"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Puts two video files side by side to see whether they are the same episode or movie, and which one is right."
@@ -23,6 +23,8 @@ rfd = "0.18.0"
 rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Checks that an update was downloaded undamaged.
+sha2 = "0.10"
 # Asks The Movie Database about the episode.
 ureq = { version = "3.6", features = ["json"] }
 
