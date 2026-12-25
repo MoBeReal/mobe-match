@@ -470,7 +470,7 @@ pub enum Use {
 }
 
 /// What is known about the file so far.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct State {
     /// The first picture is there.
     pub ready: bool,
@@ -481,6 +481,12 @@ pub struct State {
     /// Brighter than a normal picture (HDR).
     pub hdr: bool,
     pub tracks: Vec<Track>,
+}
+
+impl State {
+    pub fn has_video(&self) -> bool {
+        self.tracks.iter().any(|t| t.kind == "video" && !t.cover)
+    }
 }
 
 pub struct Player {
@@ -634,10 +640,6 @@ impl Player {
         !self.state.ready || self.seeking.is_some() || self.wanted.is_some()
     }
 
-    pub fn has_video(&self) -> bool {
-        self.state.tracks.iter().any(|t| t.kind == "video" && !t.cover)
-    }
-
     pub fn set_paused(&self, paused: bool) {
         self.core.set("pause", if paused { "yes" } else { "no" });
     }
@@ -764,6 +766,10 @@ impl<T> Stills<T> {
         if self.current.as_ref().is_some_and(&unwanted) {
             self.current = None;
         }
+    }
+
+    pub fn state(&self) -> &State {
+        &self.player.state
     }
 
     pub fn failed(&self) -> bool {
