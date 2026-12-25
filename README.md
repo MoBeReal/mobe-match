@@ -7,6 +7,21 @@ named downloads in a Plex library.
 The two files can have any format, resolution and length. The app only reads them: it never
 changes, moves or deletes a file.
 
+## Download
+
+Get the zip from the [latest release](https://github.com/MoBeReal/mobe-match/releases/latest),
+unpack it anywhere, and start `mobe-match.exe`. Keep `libmpv-2.dll` next to it.
+
+## Updates
+
+When the app starts, it looks on GitHub for a newer version, downloads it in the background,
+checks its checksum and puts it in the place of the old program. Then **Update** appears at the
+top: click it to restart with the new version and the same files, or leave it, and the new
+version is used the next time. The settings (⚙) can turn this off or check right away.
+
+Only `mobe-match.exe` is replaced, also when you built it yourself. The mpv engine isn't
+updated.
+
 ## Build and run (Windows)
 
 1. Once: right-click `get-mpv.ps1` and choose **Run with PowerShell**. It downloads the mpv
@@ -87,12 +102,14 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 * `src/sound.rs` compares the sound and `src/picture.rs` compares pictures.
 * `src/identify.rs` decides which episode a file is from the pictures found in it.
 * `src/titles.rs` reads the names and `src/tmdb.rs` asks TMDB.
+* `src/update.rs` looks for new versions and installs them.
 * `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Twins and MoBe Bookmarks.
 * `assets/draw_icon.py` draws the icon (`pip install cairocffi`, then
   `python assets/draw_icon.py assets`).
 
 `cargo test` runs the tests. `.github/workflows/build.yml` builds and tests the app on
-Windows for every push, and publishes a release when a tag such as `v0.1.0` is pushed.
+Windows for every push. To publish a new version, raise `version` in `Cargo.toml`: when that
+reaches `main`, the release is made, and the app updates itself to it.
 
 ## License
 
