@@ -90,8 +90,12 @@ video are found too. A subtitle file can also be dropped on a video.
 * **Which episode a file really is.** **Is it the right one?** works with one file or two. It
   goes through each file for frames that look like the official pictures of the whole season,
   and says "A looks right" or, for example, "A looks like S02E07, not S02E05". First only the
-  keyframes, and if that's not enough, a frame every two seconds or so, which can take minutes
+  keyframes, and unless that finds the expected episode, a frame every two seconds or so, which can take minutes
   for a big file on the network. See `src/identify.rs`.
+
+  When A and B are the same video, what is found in one counts for both. An episode with the
+  best bits of a season has pictures that are in other episodes too, so finding those doesn't
+  count against the name.
 
   The answer is a strong hint, not proof. The app says "can't tell" when no picture is found,
   because some official pictures aren't in the episode at all, and "may be" when pictures of

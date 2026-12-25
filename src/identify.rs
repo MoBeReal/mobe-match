@@ -20,7 +20,7 @@ pub struct Place {
 }
 
 /// The best few places for every picture.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scores {
     places: Vec<Vec<Place>>,
 }
@@ -40,6 +40,14 @@ impl Scores {
         places.truncate(4);
     }
 
+    /// Takes in what was found in another copy of the same video. `time` turns a time in that
+    /// copy into one in this file.
+    pub fn add_all(&mut self, other: &Scores, time: impl Fn(f64) -> f64) {
+        for (picture, places) in other.places.iter().enumerate() {
+            places.iter().for_each(|p| self.add(picture, p.score, time(p.time)));
+        }
+    }
+
     fn of(&self, picture: usize) -> &[Place] {
         self.places.get(picture).map_or(&[], Vec::as_slice)
     }
@@ -51,6 +59,9 @@ pub struct Question<'a> {
     pub pictures: &'a [usize],
     /// For each episode, whether the file should be it.
     pub expected: &'a [bool],
+    /// For each episode, whether it's put together from other ones, such as the best bits of a
+    /// season. Its pictures can be in those too.
+    pub mixed: &'a [bool],
     pub duration: f64,
     /// Episodes can start with scenes from earlier ones and end with scenes from the next.
     pub recaps: bool,
@@ -95,6 +106,11 @@ impl Question<'_> {
             edge[*episode] |= places.iter().any(|p| p.score >= FOUND && self.at_edge(p.time));
         }
         let mut found: Vec<usize> = (0..best.len()).filter(|e| best[*e] >= FOUND).collect();
+        // Next to an episode of its own, one with bits of others proves nothing.
+        let counts = |e: usize| self.expected[e] || !self.mixed[e];
+        if found.iter().any(|e| counts(*e)) {
+            found.retain(|e| counts(*e));
+        }
         found.sort_by(|a, b| weight[*b].total_cmp(&weight[*a]));
         let Some(first) = found.first().copied() else {
             let maybe: Vec<usize> = (0..edge.len()).filter(|e| edge[*e]).collect();
@@ -102,12 +118,16 @@ impl Question<'_> {
         };
         // A file can hold more than one of the expected episodes, so those aren't rivals.
         let rival = (0..weight.len())
-            .filter(|e| *e != first && !(self.expected[*e] && self.expected[first]))
+            .filter(|e| *e != first && counts(*e) && !(self.expected[*e] && self.expected[first]))
             .map(|e| weight[e])
             .fold(0.0, f32::max);
         let ahead = weight[first] - rival >= MARGIN - 1e-4;
         if self.expected[first] && (ahead || found.iter().all(|e| self.expected[*e])) {
             Answer::Right
+        } else if self.mixed[first] || (0..self.mixed.len()).any(|e| self.mixed[e] && self.expected[e]) {
+            // The bits can be from the expected episode, or the expected one has bits of this one.
+            found.extend((0..self.expected.len()).filter(|e| self.expected[*e] && best[*e] < FOUND));
+            Answer::Maybe(found)
         } else if ahead && best[first] >= CLEAR {
             Answer::Other(first)
         } else {
@@ -160,7 +180,7 @@ mod tests {
     const EXPECTED: [bool; 3] = [false, true, false];
 
     fn question() -> Question<'static> {
-        Question { pictures: &PICTURES, expected: &EXPECTED, duration: 2400.0, recaps: true }
+        Question { pictures: &PICTURES, expected: &EXPECTED, mixed: &[false; 3], duration: 2400.0, recaps: true }
     }
 
     fn scores(list: &[(usize, f32, f64)]) -> Scores {
@@ -199,7 +219,7 @@ mod tests {
         assert_eq!(answer(&[(2, 0.99, 40.0)]), Answer::Maybe(vec![1]));
         assert_eq!(answer(&[(4, 0.99, 2380.0), (2, 0.96, 900.0)]), Answer::Right);
         // Movies have none.
-        let movie = Question { pictures: &[0], expected: &[true], duration: 6000.0, recaps: false };
+        let movie = Question { pictures: &[0], expected: &[true], mixed: &[false], duration: 6000.0, recaps: false };
         assert_eq!(movie.answer(&scores(&[(0, 0.96, 10.0)])), Answer::Right);
     }
 
@@ -207,6 +227,32 @@ mod tests {
     fn double_episode() {
         let question = Question { expected: &[false, true, true], ..question() };
         assert_eq!(question.answer(&scores(&[(2, 0.97, 900.0), (4, 0.97, 1700.0)])), Answer::Right);
+    }
+
+    #[test]
+    fn episodes_with_bits_of_others() {
+        // The third episode is the best bits of the season.
+        let bits = Question { mixed: &[false, false, true], ..question() };
+        let both = scores(&[(2, 0.96, 900.0), (4, 0.99, 700.0), (5, 0.99, 1500.0)]);
+        assert_eq!(question().answer(&both), Answer::Other(2));
+        assert_eq!(bits.answer(&both), Answer::Right);
+        // On its own it doesn't say that the name is wrong.
+        assert_eq!(bits.answer(&scores(&[(4, 0.99, 700.0)])), Answer::Maybe(vec![2, 1]));
+        assert_eq!(bits.answer(&scores(&[(0, 0.99, 500.0), (4, 0.99, 700.0)])), Answer::Other(0));
+        // When the file should be the best bits, it can have pictures of any episode.
+        let named = Question { expected: &[false, false, true], ..bits };
+        assert_eq!(named.answer(&scores(&[(4, 0.99, 700.0)])), Answer::Right);
+        assert_eq!(named.answer(&scores(&[(0, 0.99, 500.0)])), Answer::Maybe(vec![0, 2]));
+    }
+
+    #[test]
+    fn two_copies_of_one_video() {
+        let mut a = scores(&[(4, 0.97, 1500.0), (2, 0.80, 900.0)]);
+        let b = scores(&[(2, 0.99, 910.0)]);
+        assert_eq!(question().answer(&a), Answer::Other(2));
+        a.add_all(&b, |time| time - 10.0);
+        assert_eq!(a.of(2), [Place { score: 0.99, time: 900.0 }]);
+        assert_eq!(question().answer(&a), Answer::Maybe(vec![1, 2]));
     }
 
     #[test]
