@@ -548,10 +548,10 @@ impl App {
         if a.player.state.error.is_some() || b.player.state.error.is_some() {
             return with("One of the files can't be played.".into(), (c.warning_bg, c.warning));
         }
-        let names = match (a.claim.episode, b.claim.episode) {
-            (Some(x), Some(y)) if x != y => {
-                format!(" By name, A is S{:02}E{:02} and B is S{:02}E{:02}.", x.0, x.1, y.0, y.1)
-            }
+        // A date and a number can be the same episode.
+        let alike = a.claim.episode.is_some() == b.claim.episode.is_some();
+        let names = match (a.claim.code(), b.claim.code()) {
+            (Some(x), Some(y)) if x != y && alike => format!(" By name, A is {x} and B is {y}."),
             _ => String::new(),
         };
         match &self.check {
@@ -686,42 +686,56 @@ impl App {
             if let Episode::Found(official, ..) = &self.episodes[side] {
                 let current = official.choices.iter().find(|c| c.id == official.chosen);
                 let mut chosen = official.chosen;
-                egui::ComboBox::from_id_salt("show")
-                    .width(if differ { 140.0 } else { 200.0 })
-                    .truncate()
-                    .selected_text(current.map_or("", |c| &c.name))
-                    .show_ui(ui, |ui| {
-                        for choice in &official.choices {
-                            ui.selectable_value(&mut chosen, choice.id, &choice.name);
-                        }
-                    });
+                // Everything has to fit in the narrowest window, also with a long name.
+                let width = match (differ, official.claim.until) {
+                    (true, Some(_)) => 104.0,
+                    (true, None) => 140.0,
+                    (false, _) => 200.0,
+                };
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    egui::ComboBox::from_id_salt("show")
+                        .width(width)
+                        .truncate()
+                        .selected_text(current.map_or("", |c| &c.name))
+                        .show_ui(ui, |ui| {
+                            for choice in &official.choices {
+                                ui.selectable_value(&mut chosen, choice.id, &choice.name);
+                            }
+                        });
+                });
                 if chosen != official.chosen {
                     let pick = official.choices.iter().find(|c| c.id == chosen).cloned();
-                    next = Some((official.claim.clone(), pick));
+                    // By date it's another episode of another show.
+                    next = Some((official.asked.clone(), pick));
                 }
                 if let Some((season, episode)) = official.claim.episode {
                     let mut step = |episode| {
-                        let claim = Claim { episode: Some((season, episode)), until: None, ..official.claim.clone() };
+                        let claim = Claim {
+                            episode: Some((season, episode)),
+                            until: None,
+                            date: None,
+                            ..official.claim.clone()
+                        };
                         next = Some((claim, current.cloned()));
                     };
                     if small_button(ui, "◀", false).on_hover_text("The episode before").clicked() && episode > 1 {
                         step(episode - 1);
                     }
-                    ui.label(RichText::new(format!("S{season:02}E{episode:02}")).font(theme::semibold(13.0)));
+                    ui.label(RichText::new(official.claim.code().unwrap_or_default()).font(theme::semibold(13.0)));
                     if small_button(ui, "▶", false).on_hover_text("The next episode").clicked() {
-                        step(episode + 1);
+                        step(official.claim.until.unwrap_or(episode) + 1);
                     }
                 }
             }
             if small_button(ui, "Change", self.editing).on_hover_text("Look up something else").clicked() {
                 self.editing = !self.editing;
-                let claim = match &self.episodes[side] {
-                    Episode::Found(official, _) => official.claim.clone(),
-                    _ => self.named[side].clone().unwrap_or_default(),
-                };
+                let claim = self.shown_claim(side);
                 let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
                 let (season, episode) = claim.episode.unzip();
-                self.edit = (claim.title, number(claim.year), number(season), number(episode));
+                let until = claim.until.map(|u| format!("-{u}")).unwrap_or_default();
+                let episode = episode.map(|e| format!("{e}{until}")).or(claim.date).unwrap_or_default();
+                self.edit = (claim.title, number(claim.year), number(season), episode);
             }
             if self.searching() {
                 ui.spinner();
@@ -745,10 +759,10 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (title, year, season, episode) = &mut self.edit;
                 for (value, hint, width) in [
-                    (title, "Show or movie", 190.0),
-                    (year, "Year", 44.0),
-                    (season, "Season", 48.0),
-                    (episode, "Episode", 52.0),
+                    (title, "Show or movie", 150.0),
+                    (year, "Year", 56.0),
+                    (season, "Season", 74.0),
+                    (episode, "Episode or date", 122.0),
                 ] {
                     let field = widgets::text_field(ui, value, hint, width);
                     enter |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -758,21 +772,36 @@ impl App {
             if enter {
                 let (title, year, season, episode) = &self.edit;
                 let number = |text: &str| text.trim().parse::<u32>().ok();
-                next = Some((
-                    Claim {
-                        title: title.trim().to_owned(),
-                        year: number(year),
-                        // Without a season and an episode it's a movie.
-                        episode: number(season).zip(number(episode)),
-                        until: None,
-                    },
-                    None,
-                ));
+                let (first, until, date) = titles::typed(episode);
+                let before = self.shown_claim(side);
+                let mut claim = Claim {
+                    title: title.trim().to_owned(),
+                    year: number(year),
+                    // Without a season and an episode, or a date, it's a movie.
+                    episode: number(season).zip(first),
+                    until,
+                    date,
+                    tmdb: None,
+                };
+                // Only another episode of the same show.
+                if (&claim.title, claim.year, claim.is_series()) == (&before.title, before.year, before.is_series()) {
+                    claim.tmdb = before.tmdb;
+                }
+                next = Some((claim, None));
                 self.editing = false;
             }
         }
         if let Some((claim, pick)) = next {
             self.look_up(sides, claim, pick);
+        }
+    }
+
+    /// What was looked up for a side, or what its name says.
+    fn shown_claim(&self, side: usize) -> Claim {
+        match &self.episodes[side] {
+            // The show that was chosen, which can be another one than the name says.
+            Episode::Found(official, _) => Claim { tmdb: Some(official.chosen), ..official.claim.clone() },
+            _ => self.named[side].clone().unwrap_or_default(),
         }
     }
 
@@ -974,10 +1003,7 @@ fn describe(
 ) -> (String, &'static str) {
     let season = claim.episode.map(|e| e.0);
     let code = |number: u32| format!("S{:02}E{number:02}", season.unwrap_or(0));
-    let expected = match claim.episode {
-        Some((_, number)) => claim.until.map_or_else(|| code(number), |until| format!("{}-E{until:02}", code(number))),
-        None => format!("\"{title}\""),
-    };
+    let expected = claim.code().unwrap_or_else(|| format!("\"{title}\""));
     let none = "None of the season's official pictures were found in it. That happens, because some official pictures aren't in the episode at all.";
     match conclusion {
         Conclusion::Right => {
