@@ -87,7 +87,7 @@ enum Pass {
     /// Keyframes only, which is fast. Most new shots start with one.
     #[default]
     Quick,
-    /// Every two seconds or so, when the first pass found nothing.
+    /// Every two seconds or so, unless the first pass found what was expected.
     Thorough,
     /// All around the best places.
     Close,
@@ -101,6 +101,8 @@ struct Gallery {
     parts: Vec<Part>,
     /// For each picture, the index of its part.
     owners: Vec<usize>,
+    /// For each part, whether it's put together from other episodes.
+    mixed: Vec<bool>,
     looks: Vec<Look>,
     textures: Vec<TextureHandle>,
 }
@@ -125,12 +127,14 @@ impl Gallery {
         looks.retain(|_| keep.next().unwrap());
         let mut keep = shared.iter().map(|s| !s);
         textures.retain(|_| keep.next().unwrap());
-        Self { season, parts, owners, looks, textures }
+        let mixed = parts.iter().map(Part::is_mixed).collect();
+        Self { season, parts, owners, mixed, looks, textures }
     }
 
     fn question<'a>(&'a self, expected: &'a [bool], duration: f64) -> Question<'a> {
         // Movies have no recaps.
-        Question { pictures: &self.owners, expected, duration, recaps: self.season.is_some() }
+        let recaps = self.season.is_some();
+        Question { pictures: &self.owners, expected, mixed: &self.mixed, duration, recaps }
     }
 }
 
@@ -142,6 +146,9 @@ struct Best {
     texture: TextureHandle,
 }
 
+/// A place, which official picture it shows, and its frame.
+type Found = (Place, usize, Arc<image::RgbaImage>);
+
 /// The search for the official pictures in one file.
 struct Search {
     /// `None` while the season's pictures are being fetched.
@@ -152,12 +159,14 @@ struct Search {
     asked: usize,
     done: usize,
     scores: Scores,
-    /// The frame that looks most like each picture.
+    /// The frame that looks most like each picture. At the end only those that show it are kept.
     frames: Vec<Option<(Place, Arc<image::RgbaImage>)>>,
     best: Option<Best>,
     pass: Pass,
     /// Set when it's finished.
     answer: Option<Answer>,
+    /// What was found in the other file, the same video, counts here too.
+    shared: bool,
 }
 
 impl Search {
@@ -173,7 +182,25 @@ impl Search {
             best: None,
             pass: Pass::Quick,
             answer: None,
+            shared: false,
         }
+    }
+
+    /// What it comes to together with the search in another copy of the same video. `time`
+    /// turns a time in that copy into one in this file.
+    fn with(&self, other: &Search, time: impl Fn(f64) -> f64) -> Option<(Answer, Option<Found>)> {
+        let gallery = self.gallery.as_ref()?;
+        let mut scores = self.scores.clone();
+        scores.add_all(&other.scores, &time);
+        let question = gallery.question(&self.expected, self.duration);
+        let answer = question.answer(&scores);
+        let best = question.evidence(&scores, &answer).and_then(|(picture, _)| {
+            let frame = |s: &Search| s.frames.get(picture)?.clone();
+            let theirs = || frame(other).map(|(p, image)| (Place { time: time(p.time), ..p }, image));
+            let (place, image) = frame(self).or_else(theirs)?;
+            Some((place, picture, image))
+        });
+        Some((answer, best))
     }
 
     fn part(&self, index: usize) -> Option<&Part> {
@@ -650,6 +677,11 @@ impl App {
             }
         }
         self.take_stills(ctx);
+        self.take_messages(ctx);
+        self.share_searches(ctx);
+    }
+
+    fn take_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::Sound(generation, result) if generation == self.generation => self.sound_checked(result),
@@ -1011,6 +1043,17 @@ impl App {
         self.sides.iter().flatten().any(|s| s.search.as_ref().is_some_and(|s| s.answer.is_none()))
     }
 
+    /// Once both files have been searched and turn out to be the same video, but the answers
+    /// differ or neither is sure, what was found in one counts for both. A picture can be
+    /// missed in one of them.
+    fn share_searches(&mut self, ctx: &egui::Context) {
+        let Compared::Same(link) = self.compared() else { return };
+        let [Some(a), Some(b)] = &mut self.sides else { return };
+        if let (Some(a), Some(b)) = (&mut a.search, &mut b.search) {
+            share(ctx, a, b, link);
+        }
+    }
+
     /// What the search says about each file, taking into account whether they are the same.
     fn conclusions(&self) -> [Option<Conclusion>; 2] {
         let of = |i: usize| {
@@ -1121,6 +1164,30 @@ fn start_search(side: &mut Side, gallery: Rc<Gallery>, expected: impl Fn(u32) ->
     search.gallery = Some(gallery);
 }
 
+/// Gives both searches the answer that follows from what was found in either file.
+fn share(ctx: &egui::Context, a: &mut Search, b: &mut Search, link: Link) {
+    let done = |s: &Search| s.answer.is_some() && !s.shared;
+    let same = a.gallery.as_ref().zip(b.gallery.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b));
+    if !(same && done(a) && done(b)) {
+        return;
+    }
+    // When only one is sure, or they agree, that's the answer for both already.
+    match (a.sure_of(), b.sure_of()) {
+        (Some(x), Some(y)) if x != y => {}
+        (None, None) => {}
+        _ => return,
+    }
+    let together = [a.with(b, |time| link.to_a(time)), b.with(a, |time| link.to_b(time))];
+    for (search, together) in [a, b].into_iter().zip(together) {
+        let Some((answer, best)) = together else { continue };
+        search.answer = Some(answer);
+        if let Some((place, picture, image)) = best {
+            search.best = Some(Best { place, picture, texture: texture(ctx, &image) });
+        }
+        search.shared = true;
+    }
+}
+
 /// Asks for frames from the whole file: every two seconds, or `most` of them for a long one.
 fn ask_through(stills: &mut Stills<Purpose>, duration: f64, most: f64, pass: Pass) -> usize {
     let step = (duration / most).max(2.0);
@@ -1171,9 +1238,12 @@ fn searched(side: &mut Side, ctx: &egui::Context, image: image::RgbaImage, time:
             let (_, image) = search.frames[picture].as_ref()?;
             Some(Best { place, picture, texture: texture(ctx, image) })
         });
-        search.frames.clear();
+        for frame in &mut search.frames {
+            frame.take_if(|(place, _)| place.score < identify::FOUND);
+        }
         search.answer = Some(answer);
-    } else if pass == Pass::Quick && !matches!(answer, Answer::Right | Answer::Other(_)) {
+    } else if pass == Pass::Quick && answer != Answer::Right {
+        // Also when it looks like another episode: the keyframes can miss the expected one.
         search.pass = Pass::Thorough;
         search.asked = ask_through(stills, search.duration, 1800.0, Pass::Thorough);
     } else {
@@ -1288,6 +1358,52 @@ mod tests {
         let other = || sound(Verdict::Different);
         assert_eq!(together(&other(), &pictures(compare::Verdict::Same(link))), Compared::Same(link));
         assert_eq!(together(&other(), &pictures(compare::Verdict::Unsure("why"))), Compared::Different);
+    }
+
+    #[test]
+    fn searches_in_the_same_video() {
+        let ctx = egui::Context::default();
+        let picture = |seed: u32| {
+            image::RgbaImage::from_fn(64, 36, |x, y| {
+                let v = (x * seed * 7 + y * (seed + 3) * 5) as u8;
+                image::Rgba([v, v, v, 255])
+            })
+        };
+        let part =
+            |number| Part { number, name: String::new(), overview: String::new(), pictures: vec![picture(number)] };
+        let gallery = Rc::new(Gallery::new(&ctx, Some((8, 2)), vec![part(1), part(2)]));
+        assert_eq!(gallery.owners, [0, 1]);
+        let search = |found: usize, score: f32, time: f64, answer: Answer| {
+            let mut search = Search::new(1740.0);
+            search.gallery = Some(gallery.clone());
+            search.expected = vec![true, false];
+            search.scores.add(found, score, time);
+            search.frames = vec![None, None];
+            search.frames[found] = Some((Place { score, time }, Arc::new(picture(9))));
+            search.answer = Some(answer);
+            search
+        };
+        // B starts 10 seconds later. The expected picture was only found there.
+        let link = Link { offset: 10.0, rate: 1.0 };
+        let mut a = search(1, 0.955, 1500.0, Answer::Other(1));
+        let mut b = search(0, 0.99, 493.0, Answer::Right);
+        share(&ctx, &mut a, &mut b, link);
+        for (search, time) in [(&a, 483.0), (&b, 493.0)] {
+            assert_eq!(search.answer, Some(Answer::Right));
+            let best = search.best.as_ref().unwrap();
+            assert_eq!((best.picture, best.place), (0, Place { score: 0.99, time }));
+        }
+        // One that's sure isn't made less sure by the other.
+        let mut a = search(1, 0.99, 1500.0, Answer::Maybe(vec![0, 1]));
+        let mut b = search(0, 0.99, 493.0, Answer::Right);
+        share(&ctx, &mut a, &mut b, link);
+        assert_eq!((a.answer, b.answer), (Some(Answer::Maybe(vec![0, 1])), Some(Answer::Right)));
+        // Not before both are finished.
+        let mut a = search(1, 0.955, 1500.0, Answer::Other(1));
+        let mut b = search(0, 0.99, 493.0, Answer::Right);
+        b.answer = None;
+        share(&ctx, &mut a, &mut b, link);
+        assert_eq!(a.answer, Some(Answer::Other(1)));
     }
 
     #[test]

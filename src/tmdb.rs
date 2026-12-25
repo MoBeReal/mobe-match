@@ -78,6 +78,19 @@ pub struct Part {
     pub pictures: Vec<RgbaImage>,
 }
 
+impl Part {
+    /// Whether it's put together from other episodes, such as the best bits of a season.
+    pub fn is_mixed(&self) -> bool {
+        const NAMES: [&str; 6] = ["unseen bits", "best bits", "highlights", "compilation", "outtakes", "clip show"];
+        const STORIES: [&str; 5] = ["unseen footage", "unseen bits", "best bits", "compilation of", "highlights from"];
+        let has = |text: &str, words: &[&str]| {
+            let text = text.to_lowercase();
+            words.iter().any(|w| text.contains(w))
+        };
+        has(&self.name, &NAMES) || has(&self.overview, &STORIES)
+    }
+}
+
 pub struct Client {
     key: String,
     api: String,
@@ -462,6 +475,17 @@ mod tests {
 
         let movie = client("short").look_up(&claim("Bulb", Some(2010), None), None).unwrap();
         assert_eq!((movie.name.as_str(), movie.minutes, movie.pictures.len()), ("Bulb", None, 0));
+    }
+
+    #[test]
+    fn episodes_made_of_others() {
+        let mixed = |name: &str, overview: &str| {
+            Part { number: 1, name: name.into(), overview: overview.into(), pictures: Vec::new() }.is_mixed()
+        };
+        assert!(mixed("The Unseen Bits (Series 2)", ""));
+        assert!(mixed("Episode 9", "Highlights and unseen footage from the show."));
+        assert!(!mixed("The Best of Both Worlds", "An unseen enemy attacks."));
+        assert!(!mixed("Switch", "It goes dark."));
     }
 
     #[test]
