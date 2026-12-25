@@ -1014,7 +1014,7 @@ fn progress(search: &Search) -> (String, Color32) {
     let Some(_) = &search.gallery else { return ("getting the pictures…".into(), p().text_2) };
     if search.answer.is_none() {
         if search.hint.as_ref().is_some_and(|h| h.left > 0) {
-            return ("checking the same moment…".into(), p().text_2);
+            return ("same moment…".into(), p().text_2);
         }
         let done = search.done as f32 / search.asked.max(1) as f32 * 100.0;
         let pass = match search.pass {
@@ -1025,6 +1025,10 @@ fn progress(search: &Search) -> (String, Color32) {
         return (format!("{pass}, {done:.0}%"), p().text_2);
     }
     match &search.best {
+        // The other file was recognized at this moment.
+        Some(b) if search.hint.is_some() && b.place.score >= identify::ALIKE => {
+            (format!("same moment, {}", clock(b.place.time)), p().success)
+        }
         Some(b) if b.place.score >= identify::FOUND => (format!("found at {}", clock(b.place.time)), p().success),
         Some(b) => (format!("closest, {:.0}% alike", b.place.score.max(0.0) * 100.0), p().warning),
         None => ("nothing".into(), p().warning),

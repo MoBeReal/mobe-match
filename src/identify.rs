@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 
 /// From this score on, a frame shows the same moment as the official picture.
 pub const FOUND: f32 = 0.93;
+/// Enough at the moment where another copy of the same video shows the picture.
+pub const ALIKE: f32 = 0.8;
 /// Saying that a file is another episode than its name says takes a clearer match.
 const CLEAR: f32 = 0.95;
 /// How much more there must be for one episode than for any other. The same view of a house
