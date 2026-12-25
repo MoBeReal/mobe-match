@@ -845,7 +845,7 @@ impl App {
             self.named[i] = claim.clone();
             // The other file, or the one that was here before, can have the same name.
             let known = self.episodes.iter().find(|e| match e {
-                Episode::Found(official, _) => Some(&official.claim) == claim.as_ref(),
+                Episode::Found(official, _) => Some(&official.asked) == claim.as_ref(),
                 _ => false,
             });
             let known = known.cloned();
@@ -870,7 +870,7 @@ impl App {
     /// What a file should be, by its own name, or by the other's if its own says too little.
     fn claim(&self, side: usize) -> Option<Claim> {
         let own = &self.sides[side].as_ref()?.claim;
-        let other = self.sides[1 - side].as_ref().map(|s| &s.claim).filter(|c| !c.title.is_empty());
+        let other = self.sides[1 - side].as_ref().map(|s| &s.claim).filter(|c| !c.is_empty());
         expected(own, other).cloned()
     }
 
@@ -1098,8 +1098,8 @@ fn is_right(numbers: &[u32], official: &Official) -> bool {
 /// The claim to go by: a file's own, unless the other says which episode it is and this one
 /// doesn't.
 fn expected<'a>(own: &'a Claim, other: Option<&'a Claim>) -> Option<&'a Claim> {
-    let clearer = other.filter(|o| o.episode.is_some() && own.episode.is_none() && own.year.is_none());
-    clearer.or(Some(own).filter(|c| !c.title.is_empty())).or(other)
+    let clearer = other.filter(|o| o.is_series() && !own.is_series() && own.year.is_none() && own.tmdb.is_none());
+    clearer.or(Some(own).filter(|c| !c.is_empty())).or(other)
 }
 
 fn stop_search(side: &mut Side) {
@@ -1300,6 +1300,10 @@ mod tests {
         assert_eq!(expected(&unclear, Some(&five)), Some(&five));
         assert_eq!(expected(&unclear, Some(&movie)), Some(&unclear));
         assert_eq!(expected(&unclear, None), Some(&unclear));
+        let (dated, tagged) = (claim("Show 2026-12-24.mkv"), claim("abc123 {tmdb-5}.mkv"));
+        assert_eq!(expected(&unclear, Some(&dated)), Some(&dated));
+        assert_eq!(expected(&dated, Some(&five)), Some(&dated));
+        assert_eq!(expected(&tagged, Some(&five)), Some(&tagged));
         assert_eq!(expected(&Claim::default(), Some(&movie)), Some(&movie));
         assert_eq!(expected(&Claim::default(), None), None);
     }

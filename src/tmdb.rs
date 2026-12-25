@@ -6,7 +6,7 @@ use std::time::Duration;
 use image::RgbaImage;
 use serde_json::Value;
 
-use crate::titles::Claim;
+use crate::titles::{Claim, plain};
 
 /// The notice TMDB asks every app to show.
 pub const NOTICE: &str = "This product uses the TMDB API but is not endorsed or certified by TMDB.";
@@ -17,6 +17,8 @@ const PICTURES: usize = 5;
 const SEASON_PICTURES: usize = 4;
 /// Of a longer season, only the episodes around the expected one are looked at.
 const SEASON_EPISODES: usize = 60;
+/// How many seasons are looked through for a date.
+const DATE_SEASONS: usize = 4;
 
 /// A show or movie whose name fits.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +28,9 @@ pub struct Choice {
 }
 
 pub struct Official {
+    /// What was looked up.
+    pub asked: Claim,
+    /// The same, with the season and the episode if only the date was known.
     pub claim: Claim,
     /// The shows or movies with a name like this, best first, and the one used.
     pub choices: Vec<Choice>,
@@ -42,6 +47,16 @@ impl Official {
     /// Whether they are the same episode or movie, however it was looked up.
     pub fn is_same(&self, other: &Official) -> bool {
         (self.chosen, self.claim.episode, self.claim.until) == (other.chosen, other.claim.episode, other.claim.until)
+    }
+
+    /// Together with the next episode in the same file.
+    fn and(mut self, next: Official) -> Official {
+        self.name = format!("{} / {}", self.name, next.name);
+        let stories = [self.overview, next.overview];
+        self.overview = stories.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        self.minutes = self.minutes.zip(next.minutes).map(|(a, b)| a + b);
+        self.pictures.extend(next.pictures);
+        self
     }
 
     /// This one alone, to search a file for.
@@ -88,29 +103,77 @@ impl Client {
     /// Looks up what `claim` says. `pick` is one of the earlier choices; without it the best
     /// match is used.
     pub fn look_up(&self, claim: &Claim, pick: Option<Choice>) -> Result<Official, String> {
-        if claim.title.is_empty() {
+        if claim.is_empty() {
             return Err("The file's name doesn't say which show or movie it is.".into());
         }
-        let series = claim.episode.is_some();
-        let choices = self.search(claim, series)?;
-        let chosen = pick.or_else(|| choices.first().cloned()).ok_or_else(|| {
-            format!("TMDB has no {} called \"{}\".", if series { "show" } else { "movie" }, claim.title)
+        let series = claim.is_series();
+        let kind = if series { "show" } else { "movie" };
+        // A number in the name leaves no doubt, if TMDB knows it.
+        let tagged = claim.tmdb.map(|id| self.by_number(id, series)).transpose()?.flatten();
+        let mut choices = if claim.title.is_empty() { Vec::new() } else { self.search(claim, series)? };
+        if let Some(tagged) = tagged {
+            choices.retain(|c| c.id != tagged.id);
+            choices.insert(0, tagged);
+        }
+        let chosen = pick.or_else(|| choices.first().cloned()).ok_or_else(|| match claim.tmdb {
+            Some(id) if claim.title.is_empty() => format!("TMDB has no {kind} with the number {id}."),
+            _ => format!("TMDB has no {kind} called \"{}\".", claim.title),
         })?;
-        let mut official = match claim.episode {
-            Some((season, episode)) => self.episode(&chosen, season, episode)?,
+        let mut found = claim.clone();
+        if let (None, Some(date)) = (claim.episode, &claim.date) {
+            let (season, first, last) = self.on_date(&chosen, date)?;
+            (found.episode, found.until) = (Some((season, first)), (last > first).then_some(last));
+        }
+        let mut official = match found.episode {
+            Some((season, first)) => self.episodes(&chosen, season, first, found.until.unwrap_or(first))?,
             None => self.movie(&chosen)?,
         };
-        official.claim = claim.clone();
+        official.claim = found;
+        official.asked = claim.clone();
         official.choices = choices;
         Ok(official)
     }
 
+    /// The show or movie with this number.
+    fn by_number(&self, id: u64, series: bool) -> Result<Option<Choice>, String> {
+        let info = self.get(&format!("/{}/{id}", if series { "tv" } else { "movie" }), &[])?;
+        Ok(info.and_then(|i| choice(&i, series)))
+    }
+
+    /// The season and the first and last episode that were first shown on a day.
+    fn on_date(&self, show: &Choice, date: &str) -> Result<(u32, u32, u32), String> {
+        let info = self
+            .get(&format!("/tv/{}", show.id), &[])?
+            .ok_or_else(|| format!("TMDB has no details about {}.", show.name))?;
+        let mut seasons: Vec<(u32, &str)> = info["seasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some((s["season_number"].as_u64()? as u32, s["air_date"].as_str().unwrap_or_default())))
+            .collect();
+        // The last season that had started by then goes first, and specials go last. Dates
+        // written like this can be compared as text.
+        seasons.sort_by(|a, b| {
+            let started = |s: &(u32, &str)| !s.1.is_empty() && s.1 <= date;
+            (a.0 == 0)
+                .cmp(&(b.0 == 0))
+                .then(started(b).cmp(&started(a)))
+                .then_with(|| if started(a) { b.1.cmp(a.1) } else { a.1.cmp(b.1) })
+        });
+        for (season, _) in seasons.into_iter().take(DATE_SEASONS) {
+            let info = self.get(&format!("/tv/{}/season/{season}", show.id), &[])?.unwrap_or_default();
+            let that_day = info["episodes"].as_array().into_iter().flatten().filter(|e| e["air_date"] == date);
+            let mut numbers: Vec<u32> = that_day.filter_map(|e| Some(e["episode_number"].as_u64()? as u32)).collect();
+            numbers.sort();
+            if let (Some(first), Some(last)) = (numbers.first(), numbers.last()) {
+                return Ok((season, *first, *last));
+            }
+        }
+        Err(format!("TMDB has no episode of {} from {date}.", show.name))
+    }
+
     fn search(&self, claim: &Claim, series: bool) -> Result<Vec<Choice>, String> {
-        let (page, year_name, name, date) = if series {
-            ("/search/tv", "first_air_date_year", "name", "first_air_date")
-        } else {
-            ("/search/movie", "year", "title", "release_date")
-        };
+        let (page, year_name) = if series { ("/search/tv", "first_air_date_year") } else { ("/search/movie", "year") };
         let year = claim.year.map(|y| y.to_string());
         let mut found = Value::Null;
         // The year in a file's name is sometimes wrong, so then without it.
@@ -122,44 +185,50 @@ impl Client {
                 break;
             }
         }
-        let results = found["results"].as_array().cloned().unwrap_or_default();
-        let mut choices: Vec<Choice> = results
-            .iter()
-            .take(10)
-            .filter_map(|r| {
-                let year = r[date].as_str().and_then(|d| d.get(..4)).unwrap_or_default();
-                let name = r[name].as_str()?;
-                let name = if year.is_empty() { name.to_owned() } else { format!("{name} ({year})") };
-                Some(Choice { id: r["id"].as_u64()?, name })
-            })
-            .collect();
+        let results = found["results"].as_array().into_iter().flatten();
+        let mut choices: Vec<Choice> = results.take(10).filter_map(|r| choice(r, series)).collect();
         // TMDB sorts by popularity; a show with exactly this name goes first.
-        let plain =
-            |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
         let wanted = plain(&claim.title);
         choices.sort_by_key(|c| plain(c.name.rsplit_once(" (").map_or(c.name.as_str(), |(n, _)| n)) != wanted);
         Ok(choices)
     }
 
-    fn episode(&self, show: &Choice, season: u32, episode: u32) -> Result<Official, String> {
-        let page = format!("/tv/{}/season/{season}/episode/{episode}", show.id);
-        let info = self
-            .get(&page, &[("append_to_response", "images")])?
-            .ok_or_else(|| format!("TMDB has no season {season}, episode {episode} of {}.", show.name))?;
-        Ok(self.official(show, &info, "name", "air_date", "still_path", "stills"))
+    /// One episode, or all of those in one file taken together.
+    fn episodes(&self, show: &Choice, season: u32, first: u32, last: u32) -> Result<Official, String> {
+        let pictures = (PICTURES / (last - first + 1) as usize).max(1);
+        let mut all: Option<Official> = None;
+        for number in first..=last {
+            let page = format!("/tv/{}/season/{season}/episode/{number}", show.id);
+            let Some(info) = self.get(&page, &[("append_to_response", "images")])? else {
+                if all.is_none() {
+                    return Err(format!("TMDB has no season {season}, episode {number} of {}.", show.name));
+                }
+                // TMDB can have a double episode as one.
+                break;
+            };
+            let next = self.official(show, &info, ["name", "air_date", "still_path", "stills"], pictures);
+            all = Some(match all {
+                None => next,
+                Some(before) => before.and(next),
+            });
+        }
+        all.ok_or_else(|| "There is no such episode.".into())
     }
 
     fn movie(&self, movie: &Choice) -> Result<Official, String> {
         let info = self
             .get(&format!("/movie/{}", movie.id), &[("append_to_response", "images")])?
             .ok_or_else(|| format!("TMDB has no details about {}.", movie.name))?;
-        Ok(self.official(movie, &info, "title", "release_date", "backdrop_path", "backdrops"))
+        Ok(self.official(movie, &info, ["title", "release_date", "backdrop_path", "backdrops"], PICTURES))
     }
 
-    fn official(&self, chosen: &Choice, info: &Value, name: &str, date: &str, main: &str, more: &str) -> Official {
+    /// `keys` are what TMDB calls the name, the date, the main picture and the others.
+    fn official(&self, chosen: &Choice, info: &Value, keys: [&str; 4], pictures: usize) -> Official {
+        let [name, date, main, more] = keys;
         let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
         let paths = picture_paths(&info[main], &info["images"][more]);
         Official {
+            asked: Claim::default(),
             claim: Claim::default(),
             choices: Vec::new(),
             chosen: chosen.id,
@@ -168,7 +237,7 @@ impl Client {
             minutes: info["runtime"].as_u64().filter(|m| *m > 0).map(|m| m as u32),
             date: text(date),
             // One that can't be fetched is simply not shown.
-            pictures: paths.iter().take(PICTURES).filter_map(|p| self.picture(p)).collect(),
+            pictures: paths.iter().take(pictures).filter_map(|p| self.picture(p)).collect(),
         }
     }
 
@@ -249,6 +318,15 @@ impl Client {
     }
 }
 
+/// A show or movie in TMDB's answer, with its year.
+fn choice(info: &Value, series: bool) -> Option<Choice> {
+    let (name, date) = if series { ("name", "first_air_date") } else { ("title", "release_date") };
+    let year = info[date].as_str().and_then(|d| d.get(..4)).unwrap_or_default();
+    let name = info[name].as_str()?;
+    let name = if year.is_empty() { name.to_owned() } else { format!("{name} ({year})") };
+    Some(Choice { id: info["id"].as_u64()?, name })
+}
+
 /// The main picture first, then the others.
 fn picture_paths(main: &Value, more: &Value) -> Vec<String> {
     let mut paths: Vec<String> = main.as_str().map(str::to_owned).into_iter().collect();
@@ -313,11 +391,28 @@ mod tests {
                         {"file_path":"/c.png","iso_639_1":"en"}]}}"#
                             .to_vec(),
                     ),
+                    "/tv/8/season/2/episode/6" => (
+                        200,
+                        br#"{"name":"Fuse","overview":"It blows.","runtime":43,"air_date":"2020-02-03",
+                        "still_path":"/d.png","images":{"stills":[]}}"#
+                            .to_vec(),
+                    ),
+                    "/tv/8" => (
+                        200,
+                        br#"{"id":8,"name":"The Lamp","first_air_date":"2019-05-01","seasons":[
+                        {"season_number":0,"air_date":"2019-01-01"},{"season_number":1,"air_date":"2019-05-01"},
+                        {"season_number":2,"air_date":"2020-02-03"},{"season_number":3,"air_date":null}]}"#
+                            .to_vec(),
+                    ),
+                    "/tv/8/season/1" => (
+                        200,
+                        br#"{"episodes":[{"episode_number":9,"name":"Wick","air_date":"2020-02-10"}]}"#.to_vec(),
+                    ),
                     "/tv/8/season/2" => (
                         200,
                         br#"{"episodes":[
-                        {"episode_number":6,"name":"Fuse","overview":"","still_path":"/d.png"},
-                        {"episode_number":5,"name":"Switch","overview":"It goes dark.","still_path":"/a.png"},
+                        {"episode_number":6,"name":"Fuse","overview":"","still_path":"/d.png","air_date":"2020-02-03"},
+                        {"episode_number":5,"air_date":"2020-02-03","name":"Switch","overview":"It goes dark.","still_path":"/a.png"},
                         {"episode_number":7,"name":"Unaired","overview":"","still_path":null}]}"#
                             .to_vec(),
                     ),
@@ -332,7 +427,7 @@ mod tests {
                     }
                     "/movie/3" => (
                         200,
-                        br#"{"title":"Bulb","overview":"","runtime":0,"release_date":"2010-01-01",
+                        br#"{"id":3,"title":"Bulb","overview":"","runtime":0,"release_date":"2010-01-01",
                         "backdrop_path":null,"images":{"backdrops":[]}}"#
                             .to_vec(),
                     ),
@@ -351,7 +446,7 @@ mod tests {
     fn episodes_movies_and_errors() {
         let address = server();
         let client = |key: &str| Client::with_addresses(key, &address, &address);
-        let claim = |title: &str, year, episode| Claim { title: title.into(), year, episode, until: None };
+        let claim = |title: &str, year, episode| Claim { title: title.into(), year, episode, ..Claim::default() };
 
         for key in ["short", &"long".repeat(20)] {
             let found = client(key).look_up(&claim("the lamp", None, Some((2, 5))), None).unwrap();
@@ -367,6 +462,36 @@ mod tests {
 
         let movie = client("short").look_up(&claim("Bulb", Some(2010), None), None).unwrap();
         assert_eq!((movie.name.as_str(), movie.minutes, movie.pictures.len()), ("Bulb", None, 0));
+    }
+
+    #[test]
+    fn dates_doubles_and_numbers() {
+        let address = server();
+        let client = Client::with_addresses("short", &address, &address);
+        let look_up = |path: &str| client.look_up(&crate::titles::read(std::path::Path::new(path)), None);
+
+        let both = look_up("The Lamp S02E05-E06.mkv").unwrap();
+        assert_eq!((both.name.as_str(), both.minutes, both.pictures.len()), ("Switch / Fuse", Some(87), 3));
+        assert_eq!(both.overview, "It goes dark.\nIt blows.");
+        // TMDB doesn't have the third.
+        assert_eq!(look_up("The Lamp S02E05-E07.mkv").unwrap().minutes, Some(87));
+
+        // Two episodes on one day, and one in the season before.
+        let dated = look_up("The Lamp 2020-02-03.mkv").unwrap();
+        assert_eq!((dated.claim.episode, dated.claim.until), (Some((2, 5)), Some(6)));
+        assert_eq!(dated.asked.episode, None);
+        let error = look_up("The Lamp 2020-02-04.mkv").err().unwrap();
+        assert_eq!(error, "TMDB has no episode of The Lamp (2019) from 2020-02-04.");
+        let show = Choice { id: 8, name: "The Lamp".into() };
+        assert_eq!(client.on_date(&show, "2020-02-10"), Ok((1, 9, 9)));
+
+        // The number counts, also when the title would find something else or nothing.
+        let tagged = look_up("The Lamp Aftershow {tmdb-8} S02E05.mkv").unwrap();
+        assert_eq!((tagged.chosen, tagged.choices.len()), (8, 2));
+        assert_eq!(look_up("{tmdb-3}.mkv").unwrap().name, "Bulb");
+        assert_eq!(look_up("{tmdb-4}.mkv").err().unwrap(), "TMDB has no movie with the number 4.");
+        // A wrong number doesn't stop it.
+        assert_eq!(look_up("The Lamp {tmdb-99} S02E05.mkv").unwrap().chosen, 8);
     }
 
     #[test]

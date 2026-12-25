@@ -76,8 +76,17 @@ video are found too. A subtitle file can also be dropped on a video.
 * **Snapshots.** Six moments of each file, taken at the same places. Click one to go there.
 * **The official episode.** The show, season and episode are read from each file's name and
   folders and looked up on [TMDB](https://www.themoviedb.org), which gives the title, the
-  story, the length and pictures. If the two names say different things, **A** and **B** switch
-  between them. ◀ ▶ go through the episodes, and **Change** looks up something else.
+  story, the length and pictures. Besides `S02E05` and `2x05` it understands:
+  * a double episode, such as `S02E05-E06`, `S02E05-06` or `2x05-2x06`: both are looked up and
+    their lengths added;
+  * a show named by date, such as `Show 2026-12-24` or `Show 24.12.2026` (the day first, like
+    Plex): the episode that was first shown on that day;
+  * a TMDB number, such as `{tmdb-1234}` or `[tmdbid-1234]`, in the name of the file or of the
+    show's or movie's folder: exactly that show or movie, whatever the title.
+
+  If the two names say different things, **A** and **B** switch
+  between them. ◀ ▶ go through the episodes, and **Change** looks up something else, also a
+  double episode (`5-6`) or a date.
 * **Which episode a file really is.** **Is it the right one?** works with one file or two. It
   goes through each file for frames that look like the official pictures of the whole season,
   and says "A looks right" or, for example, "A looks like S02E07, not S02E05". First only the
@@ -95,7 +104,7 @@ TMDB is free for personal use but asks for a key. Make an account on themoviedb.
 an API key under Settings → API, and paste the "API Read Access Token" (or the shorter "API
 Key") in the app's settings (⚙). It is kept in the app's settings file,
 `%APPDATA%\MoBe Match\data\app.ron`, unencrypted, and is only sent to TMDB. Only the title,
-year, season and episode are sent along, never the files.
+year, TMDB number, season and episode are sent along, never the files.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
 

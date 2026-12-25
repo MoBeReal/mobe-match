@@ -8,17 +8,28 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # downloads are much slower with the progress bar
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+# GitHub is sometimes busy for a moment, so a download is tried a few times.
+function Retry([scriptblock]$download) {
+    for ($try = 1; ; $try++) {
+        try { return & $download } catch {
+            if ($try -ge 5) { throw }
+            Write-Host "GitHub didn't answer properly ($($_.Exception.Message)). Trying again..."
+            Start-Sleep -Seconds (5 * $try)
+        }
+    }
+}
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ('mobe-match-mpv-' + [Guid]::NewGuid())
 $failed = $false
 try {
     New-Item -ItemType Directory -Path $work | Out-Null
-    $release = Invoke-RestMethod 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers @{ 'User-Agent' = 'mobe-match' }
+    $release = Retry { Invoke-RestMethod 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers @{ 'User-Agent' = 'mobe-match' } }
     $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d.*\.7z$' } | Select-Object -First 1
     if (-not $asset) { throw 'The latest release has no file named mpv-dev-lgpl-x86_64-*.7z.' }
 
     Write-Host ('Downloading {0} ({1:N0} MB)...' -f $asset.name, ($asset.size / 1MB))
     $archive = Join-Path $work 'mpv.7z'
-    Invoke-WebRequest $asset.browser_download_url -OutFile $archive -UseBasicParsing
+    Retry { Invoke-WebRequest $asset.browser_download_url -OutFile $archive -UseBasicParsing }
 
     # GitHub publishes a checksum of every file.
     if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
