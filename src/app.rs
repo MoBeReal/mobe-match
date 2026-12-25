@@ -1008,12 +1008,10 @@ impl App {
     fn ask_shots(side: &mut Side, time: impl Fn(usize) -> Option<f64>) {
         let Some(stills) = &mut side.stills else { return };
         stills.forget(|p| matches!(p, Purpose::Shot(_)));
-        for shot in 0..SHOTS {
-            if let Some(time) = time(shot) {
-                side.shots[shot] = None;
-                stills.ask(Purpose::Shot(shot), time, true);
-            }
-        }
+        // The pictures already there stay until the new ones replace them, so that the row doesn't
+        // flicker. They come before a search, or the old ones would stay for as long as that takes.
+        let wanted: Vec<_> = (0..SHOTS).filter_map(|shot| Some((Purpose::Shot(shot), time(shot)?))).collect();
+        stills.ask_first(wanted.into_iter());
     }
 
     fn take_stills(&mut self, ctx: &egui::Context) {
