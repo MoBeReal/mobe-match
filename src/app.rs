@@ -14,6 +14,7 @@ use eframe::egui::{self, TextureHandle, TextureId, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{self, Frame, Frames};
+use crate::folders::{self, Matches, is_kind};
 use crate::identify::{self, Answer, Place, Question, Scores};
 use crate::mpv::{self, Lib, Player, Screen, Stills, Target, Use};
 use crate::picture::Look;
@@ -286,7 +287,39 @@ struct Side {
     search: Option<Search>,
 }
 
+/// Two folders that are gone through episode by episode.
+#[derive(Default)]
+struct Review {
+    folders: [Option<PathBuf>; 2],
+    /// Goes up when the folders change, so that late answers are ignored.
+    request: u64,
+    /// While the folders are being read.
+    looking: bool,
+    matches: Matches,
+    /// Which of the pairs is open.
+    at: usize,
+    /// The files to begin with, instead of the first pair.
+    first: Vec<PathBuf>,
+}
+
+impl Review {
+    /// Forgets the folders.
+    fn end(&mut self) {
+        *self = Self { request: self.request + 1, ..Self::default() };
+    }
+
+    /// The pair to open when the folders have been read.
+    fn start(&self) -> usize {
+        let is = |file: &PathBuf| self.first.contains(file);
+        let pairs = || self.matches.pairs.iter();
+        let both = pairs().position(|p| p.files.iter().all(is));
+        both.or_else(|| pairs().position(|p| p.files.iter().any(is))).unwrap_or(0)
+    }
+}
+
 enum Message {
+    /// What the two folders have in common. With the number of the request.
+    Folders(u64, Result<Matches, String>),
     /// How far apart the two files are, or why that can't be told. With the generation it's for.
     Sound(u64, Result<Verdict, String>),
     /// The comparison of the pictures needs the frames at these times in A and in B.
@@ -332,6 +365,7 @@ pub struct App {
     lib: Result<Arc<Lib>, String>,
     screen: Screen,
     sides: [Option<Side>; 2],
+    review: Review,
     /// What the players draw in. Made once, because egui keeps the textures.
     targets: [Option<(Target, TextureId)>; 2],
     /// Where the comparison is, in A's time.
@@ -368,7 +402,7 @@ pub struct App {
     edit: (String, String, String, String),
     tx: Sender<Message>,
     rx: Receiver<Message>,
-    /// Files chosen with the file dialog, and the side they are for.
+    /// Files and folders chosen with the file dialog, and the side they are for.
     chosen: Arc<Mutex<Vec<(usize, PathBuf)>>>,
     /// From the command line; opened once the window is there.
     waiting: Vec<PathBuf>,
@@ -414,6 +448,7 @@ impl App {
             lib: Lib::load(),
             screen,
             sides: [None, None],
+            review: Review::default(),
             targets: [None, None],
             now: 0.0,
             link: Link::default(),
@@ -452,13 +487,24 @@ impl App {
         self.sides.iter().all(Option::is_none)
     }
 
-    /// Files that were dropped or chosen. `on` is the side under the mouse.
+    /// Whether there is nothing to reset.
+    fn idle(&self) -> bool {
+        self.empty() && self.review.folders.iter().all(Option::is_none)
+    }
+
+    /// Files or folders that were dropped or chosen. `on` is the side under the mouse.
     fn take_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, on: Option<usize>) {
         self.message = None;
-        let is = |path: &Path, kinds: &[&str]| {
-            path.extension().is_some_and(|e| kinds.contains(&e.to_string_lossy().to_lowercase().as_str()))
-        };
-        let (videos, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is(p, VIDEOS) && !p.is_dir());
+        let (folders, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| p.is_dir());
+        if !folders.is_empty() {
+            self.take_folders(folders, files, on);
+            return;
+        }
+        let (videos, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is_kind(p, VIDEOS));
+        // One other file can be tried in the middle of a season, which then goes on.
+        if videos.len() > 1 || (videos.len() == 1 && self.review.matches.pairs.is_empty()) {
+            self.review.end();
+        }
         match videos.as_slice() {
             [] => {}
             [one] => {
@@ -481,7 +527,7 @@ impl App {
             self.look_up_names();
         }
         for path in others {
-            if is(&path, SUBTITLES) {
+            if is_kind(&path, SUBTITLES) {
                 let side = on.or(if self.sides[0].is_some() { Some(0) } else { Some(1) });
                 if let Some(side) = side.and_then(|s| self.sides[s].as_mut()) {
                     side.player.add_subtitles(&path);
@@ -495,6 +541,87 @@ impl App {
                 self.message = Some(format!("\"{name}\" isn't a video file."));
             }
         }
+    }
+
+    /// Folders that were dropped or chosen. With one for each side, their episodes are compared
+    /// one by one, beginning with the one that `first` is of.
+    fn take_folders(&mut self, folders: Vec<PathBuf>, first: Vec<PathBuf>, on: Option<usize>) {
+        let chosen = &mut self.review.folders;
+        match folders.as_slice() {
+            [] => return,
+            [one] => {
+                let Some(side) = on.or(chosen.iter().position(Option::is_none)) else {
+                    self.message = Some("Drop the folder on the side you want to replace.".into());
+                    return;
+                };
+                if chosen[1 - side].as_ref() == Some(one) {
+                    self.message = Some("That folder is already on the other side.".into());
+                    return;
+                }
+                chosen[side] = Some(one.clone());
+            }
+            [a, b, rest @ ..] => {
+                *chosen = [Some(a.clone()), Some(b.clone())];
+                if !rest.is_empty() {
+                    self.message = Some("Only the first two folders are compared.".into());
+                }
+            }
+        }
+        self.review.first = first;
+        self.look_through();
+    }
+
+    /// Reads the two folders, in the background because they can be on the network.
+    fn look_through(&mut self) {
+        let folders = match &self.review.folders {
+            [Some(a), Some(b)] => [a.clone(), b.clone()],
+            // Without files, the window itself asks for the other one.
+            [Some(_), None] | [None, Some(_)] if !self.empty() => {
+                let other = usize::from(self.review.folders[0].is_some());
+                self.message = Some(format!("Now drop the folder to compare it with on {}.", NAMES[other]));
+                return;
+            }
+            _ => return,
+        };
+        self.review.request += 1;
+        self.review.looking = true;
+        let (tx, ctx, request) = (self.tx.clone(), self.screen.ctx.clone(), self.review.request);
+        std::thread::spawn(move || {
+            let _ = tx.send(Message::Folders(request, folders::compare(&folders, VIDEOS)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn looked_through(&mut self, ctx: &egui::Context, result: Result<Matches, String>) {
+        self.review.looking = false;
+        self.review.matches = Matches::default();
+        match result {
+            Err(e) => self.message = Some(e),
+            Ok(matches) if matches.pairs.is_empty() => {
+                self.message = Some("No episode is in both folders, going by names such as S01E01.".into());
+            }
+            Ok(matches) => {
+                self.review.matches = matches;
+                let message = self.message.take();
+                self.open_pair(ctx, self.review.start());
+                self.message = self.message.take().or(message);
+            }
+        }
+    }
+
+    /// Opens an episode of the two folders on both sides.
+    fn open_pair(&mut self, ctx: &egui::Context, at: usize) {
+        let Some(pair) = self.review.matches.pairs.get(at) else { return };
+        let [a, b] = pair.files.clone();
+        self.review.at = at;
+        self.message = None;
+        self.close(1);
+        self.now = 0.0;
+        self.settle = None;
+        self.editing = false;
+        self.open(ctx, 0, &a);
+        self.open(ctx, 1, &b);
+        self.look_up_names();
     }
 
     fn open(&mut self, ctx: &egui::Context, side: usize, path: &Path) {
@@ -553,9 +680,10 @@ impl App {
 
     /// Back to the start: no files. Nothing on the disk changes.
     fn reset(&mut self, ctx: &egui::Context) {
-        if self.empty() {
+        if self.idle() {
             return;
         }
+        self.review.end();
         self.close(0);
         self.close(1);
         self.now = 0.0;
@@ -571,8 +699,10 @@ impl App {
     fn restart(&mut self, ctx: &egui::Context) {
         let Some(updater) = &self.updater else { return };
         // A single file always opens as A.
-        let files = self.sides.iter().flatten().map(|s| s.path.clone()).collect();
-        self.restart.ask(updater.program(), files);
+        let files = self.sides.iter().flatten().map(|s| s.path.clone());
+        let reviewing = !self.review.matches.pairs.is_empty();
+        let folders = self.review.folders.iter().flatten().filter(|_| reviewing).cloned();
+        self.restart.ask(updater.program(), folders.chain(files).collect());
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -669,7 +799,7 @@ impl App {
     /// Takes in what the players and the other threads have to say.
     fn update(&mut self, ctx: &egui::Context) {
         // The last size and place are remembered, but the app starts without files, so small.
-        if !std::mem::replace(&mut self.started, true) && self.waiting.is_empty() {
+        if !std::mem::replace(&mut self.started, true) && !self.waiting.iter().any(|p| !p.is_dir()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(EMPTY_SIZE.into()));
         }
         if !self.waiting.is_empty() {
@@ -728,6 +858,9 @@ impl App {
     fn take_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
+                Message::Folders(request, result) if request == self.review.request => {
+                    self.looked_through(ctx, result);
+                }
                 Message::Sound(generation, result) if generation == self.generation => self.sound_checked(result),
                 Message::Frames(generation, times) if generation == self.generation => self.ask_frames(times),
                 Message::Pictures(generation, result) if generation == self.generation => self.pictures_checked(result),

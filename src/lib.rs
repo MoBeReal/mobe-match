@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod compare;
+pub mod folders;
 pub mod identify;
 pub mod mpv;
 pub mod picture;

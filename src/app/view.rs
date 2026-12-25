@@ -17,7 +17,7 @@ const GAP: f32 = 8.0;
 
 impl App {
     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.empty() || ctx.egui_wants_keyboard_input() {
+        if self.idle() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let pressed = |key| ctx.input(|i| i.key_pressed(key));
@@ -30,6 +30,15 @@ impl App {
                 self.reset(ctx);
             }
             return;
+        }
+        if self.empty() {
+            return;
+        }
+        if pressed(Key::N) && !popup {
+            self.step(ctx, true);
+        }
+        if pressed(Key::P) && !popup {
+            self.step(ctx, false);
         }
         for (key, seconds) in [
             (Key::ArrowLeft, -5.0),
@@ -55,6 +64,14 @@ impl App {
         }
         if pressed(Key::S) {
             self.toggle_subtitles();
+        }
+    }
+
+    /// To the next episode that's in both folders, or the one before.
+    fn step(&mut self, ctx: &egui::Context, forward: bool) {
+        let at = self.review.at;
+        if let Some(at) = if forward { Some(at + 1) } else { at.checked_sub(1) } {
+            self.open_pair(ctx, at);
         }
     }
 
@@ -116,7 +133,7 @@ impl App {
                 if toggle(ui, "⚙", self.show_settings, "Settings").clicked() {
                     self.show_settings = !self.show_settings;
                 }
-                if !self.empty()
+                if !self.idle()
                     && small_button(ui, "Reset", true).on_hover_text("Close both files and start again (Esc)").clicked()
                 {
                     let ctx = ui.ctx().clone();
@@ -138,11 +155,15 @@ impl App {
     }
 
     fn content(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        let area = ui.available_rect_before_wrap();
         let empty = self.empty();
+        if !empty && !self.review.matches.pairs.is_empty() {
+            self.pairs_row(ui);
+        }
+        let area = ui.available_rect_before_wrap();
         // What's below the videos keeps its height; the videos take the rest.
         let below = if empty { 0.0 } else { self.height_below() };
-        let message = if self.message.is_some() { 24.0 } else { 0.0 };
+        let looking = self.review.looking;
+        let message = if self.message.is_some() || looking { 24.0 } else { 0.0 };
         let caption = if empty { 0.0 } else { 72.0 };
         let width = (area.width() - GAP) / 2.0;
         let height = (area.height() - below - message - caption).max(90.0);
@@ -178,7 +199,9 @@ impl App {
         }
         ui.advance_cursor_after_rect(Rect::from_min_size(area.min, Vec2::new(area.width(), height + caption)));
 
-        if let Some(message) = &self.message {
+        if looking {
+            ui.label(RichText::new("Looking for the same episodes in both folders…").size(12.5).color(p().text_2));
+        } else if let Some(message) = &self.message {
             ui.label(RichText::new(message).size(12.5).color(p().warning));
         }
         if !empty {
@@ -186,6 +209,47 @@ impl App {
             self.findings(ui);
             self.snapshots(ui);
             self.episode_panel(ui);
+        }
+    }
+
+    /// Goes through the episodes that are in both folders.
+    fn pairs_row(&mut self, ui: &mut Ui) {
+        let (pairs, at) = (&self.review.matches.pairs, self.review.at);
+        let mut go = at;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.add_enabled_ui(at > 0, |ui| {
+                if small_button(ui, "◀ Previous", true).on_hover_text("The episode before (P)").clicked() {
+                    go = at - 1;
+                }
+            });
+            let text = format!("{}  ·  {} of {}", pairs[at].label, at + 1, pairs.len());
+            egui::ComboBox::from_id_salt("pairs")
+                .width(190.0)
+                .truncate()
+                .selected_text(RichText::new(text).font(theme::semibold(13.0)))
+                .show_ui(ui, |ui| {
+                    for (i, pair) in pairs.iter().enumerate() {
+                        let [a, b] = pair.files.each_ref().map(|f| folders::name(f));
+                        ui.selectable_value(&mut go, i, &pair.label).on_hover_text(format!("A: {a}\nB: {b}"));
+                    }
+                });
+            ui.add_enabled_ui(at + 1 < pairs.len(), |ui| {
+                if small_button(ui, "Next ▶", true).on_hover_text("The next episode (N)").clicked() {
+                    go = at + 1;
+                }
+            });
+            let alone = &self.review.matches.alone;
+            let count = alone[0].len() + alone[1].len();
+            if count > 0 {
+                let text = RichText::new(format!("{count} skipped")).size(12.0).color(p().text_2);
+                ui.label(text).on_hover_text(skipped(alone));
+            }
+        });
+        if go != at {
+            let ctx = ui.ctx().clone();
+            self.open_pair(&ctx, go);
         }
     }
 
@@ -215,7 +279,10 @@ impl App {
         let fill = if target { p().accent_bg } else { p().sidebar_bg };
         let line = if lit { p().accent } else { p().border };
         painter.rect(rect, CornerRadius::same(12), fill, Stroke::new(1.5, line), StrokeKind::Inside);
-        let middle = rect.center();
+        // Without files there's also room for a folder.
+        let folder = self.review.folders[i].as_ref().filter(|_| empty).map(|f| folders::name(f));
+        let folders = empty && !self.review.folders.iter().all(Option::is_none);
+        let middle = rect.center() - Vec2::new(0.0, if empty && !folders { 14.0 } else { 0.0 });
         painter.text(
             middle - Vec2::new(0.0, 22.0),
             Align2::CENTER_CENTER,
@@ -223,14 +290,14 @@ impl App {
             theme::semibold(34.0),
             if lit { p().accent } else { p().text_3 },
         );
-        painter.text(
-            middle + Vec2::new(0.0, 14.0),
-            Align2::CENTER_CENTER,
-            "Drop a video here",
-            FontId::proportional(14.0),
-            p().text,
-        );
-        let hint = if empty { "or both at once, or click" } else { "or click to choose" };
+        let (text, hint) = match &folder {
+            Some(name) => (name.as_str(), "click to choose another folder"),
+            None if folders => ("Drop a folder here", "or click to choose"),
+            None if empty => ("Drop a video or a folder here", "or both at once, or click"),
+            None => ("Drop a video here", "or click to choose"),
+        };
+        let text = widgets::truncated(ui, text, FontId::proportional(14.0), p().text, rect.width() - 20.0);
+        painter.galley(middle + Vec2::new(0.0, 14.0) - text.size() / 2.0, text, p().text);
         painter.text(
             middle + Vec2::new(0.0, 34.0),
             Align2::CENTER_CENTER,
@@ -238,18 +305,36 @@ impl App {
             FontId::proportional(12.0),
             p().text_2,
         );
-        if response.clicked() {
-            self.choose_file(ui.ctx(), i);
+        let mut choose = folders;
+        let mut clicked = response.clicked();
+        if empty && !folders {
+            let place = Rect::from_center_size(middle + Vec2::new(0.0, 62.0), Vec2::new(rect.width() - 20.0, 24.0));
+            let layout = Layout::centered_and_justified(egui::Direction::TopDown);
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
+            let button = small_button(&mut ui, "Choose a folder", false);
+            if button
+                .on_hover_text("Compares two folders, such as two copies of a season, episode by episode")
+                .clicked()
+            {
+                (choose, clicked) = (true, true);
+            }
+        }
+        if clicked {
+            self.choose(ui.ctx(), i, choose);
         }
     }
 
-    /// The file dialog has a thread of its own, so the window stays alive.
-    fn choose_file(&self, ctx: &egui::Context, side: usize) {
+    /// Asks for a video, or for a folder. The file dialog has a thread of its own, so the window stays alive.
+    fn choose(&self, ctx: &egui::Context, side: usize, folder: bool) {
         let (chosen, ctx) = (self.chosen.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let dialog =
-                rfd::FileDialog::new().set_title(format!("Video {}", NAMES[side])).add_filter("Videos", VIDEOS);
-            if let Some(path) = dialog.pick_file() {
+            let dialog = rfd::FileDialog::new();
+            let path = if folder {
+                dialog.set_title(format!("Folder {}", NAMES[side])).pick_folder()
+            } else {
+                dialog.set_title(format!("Video {}", NAMES[side])).add_filter("Videos", VIDEOS).pick_file()
+            };
+            if let Some(path) = path {
                 chosen.lock().unwrap().push((side, path));
                 ctx.request_repaint();
             }
@@ -1114,6 +1199,19 @@ impl Line {
         let more = if self.why.is_empty() { self.text } else { format!("{}\n{}", self.text, self.why) };
         response.on_hover_text(more);
     }
+}
+
+/// The files that are left out, for when the mouse is over their number.
+fn skipped(alone: &[Vec<PathBuf>; 2]) -> String {
+    const MOST: usize = 12;
+    let mut lines = vec!["These have no partner in the other folder, going by the episode in their names:".to_owned()];
+    for (side, files) in NAMES.iter().zip(alone) {
+        lines.extend(files.iter().take(MOST).map(|f| format!("{side}: {}", folders::name(f))));
+        if files.len() > MOST {
+            lines.push(format!("{side}: and {} more", files.len() - MOST));
+        }
+    }
+    lines.join("\n")
 }
 
 fn episode_name(ui: &mut Ui, official: &Official) {
