@@ -30,7 +30,7 @@ that they can be moved or replaced, and starts again.
 |---|---|
 | Slider, mouse wheel, arrow keys | Move both videos |
 | Shift + wheel over a video, or **Move B** | Move one video against the other, if they start at different moments |
-| **Align** | Line them up again by their sound |
+| **Align** | Line them up again, the way the app found |
 | Click a video, or Space | Play or pause both |
 | **Sound** A, B, Off | Which one you hear |
 | **Subtitles**, or S | Subtitles on or off. The list under each video chooses which ones |
@@ -51,8 +51,12 @@ video are found too. A subtitle file can also be dropped on a video.
 
 * **The sound.** Short pieces of A are looked up in B. This works across formats, volumes and
   resolutions, and also tells how many seconds later one copy starts, so the slider keeps
-  them together. It needs the same language in both files; the app says so when it can't tell.
-  See `src/sound.rs`.
+  them together. It needs the same language in both files. See `src/sound.rs`.
+* **The pictures.** When the sound isn't the same, frames of A are looked up in B. That way two
+  copies in different languages are recognized as the same video, and lined up too. Another
+  resolution, black bars, a logo or a cut-off edge don't matter much. It takes a few hundred
+  frames, so half a minute or more, and longer over a slow network. Shows where every episode
+  has the same few views, such as talk shows, may get "can't tell". See `src/compare.rs`.
 * **The lengths.** They are shown in orange when they are far apart or far from the official one.
 * **Snapshots.** Six moments of each file, taken at the same places. Click one to go there.
 * **The official episode.** The show, season and episode are read from each file's name and
@@ -84,7 +88,8 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 * `src/app.rs` is what the app does and `src/app/view.rs` is what the window shows.
 * `src/mpv.rs` is the bridge to the mpv engine: the players, the still pictures and the sound.
-* `src/sound.rs` compares the sound and `src/picture.rs` compares pictures.
+* `src/sound.rs` compares the sound of the two files and `src/compare.rs` their pictures.
+* `src/picture.rs` tells how much two pictures look alike.
 * `src/identify.rs` decides which episode a file is from the pictures found in it.
 * `src/titles.rs` reads the names and `src/tmdb.rs` asks TMDB.
 * `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Twins and MoBe Bookmarks.

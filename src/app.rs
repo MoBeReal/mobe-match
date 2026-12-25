@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, TextureHandle, TextureId, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::compare::{self, Frame, Frames};
 use crate::identify::{self, Answer, Place, Question, Scores};
 use crate::mpv::{self, Lib, Player, Screen, Stills, Target, Use};
 use crate::picture::Look;
@@ -71,6 +72,8 @@ impl Default for Settings {
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
     Shot(usize),
+    /// For the comparison of A and B: which of the frames it asked for.
+    Compare(usize),
     Search(Pass),
 }
 
@@ -211,6 +214,9 @@ struct Side {
 enum Message {
     /// How far apart the two files are, or why that can't be told. With the generation it's for.
     Sound(u64, Result<Verdict, String>),
+    /// The comparison of the pictures needs the frames at these times in A and in B.
+    Frames(u64, [Vec<f64>; 2]),
+    Pictures(u64, Result<compare::Verdict, String>),
     /// For these sides, each with the number of its request.
     Official([Option<u64>; 2], Box<Result<Official, String>>),
     /// The episodes of a season of a show.
@@ -226,12 +232,23 @@ enum Episode {
     Found(Arc<Official>, Vec<TextureHandle>),
 }
 
-/// The background check of the soundtracks.
-enum Check {
+/// A check of the two files against each other, in the background.
+enum Check<V> {
     Waiting,
     Running,
-    Done(Result<Verdict, String>),
+    Done(Result<V, String>),
 }
+
+/// What the checks say together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Compared {
+    Same(Link),
+    Different,
+    Unsure,
+}
+
+/// A frame for the comparison of the pictures: the side, which of the requests, and when.
+type Taken = (usize, usize, f64, image::RgbaImage);
 
 pub struct App {
     settings: Settings,
@@ -245,14 +262,18 @@ pub struct App {
     /// Where the comparison is, in A's time.
     now: f64,
     link: Link,
-    /// The user moved B against A, so the sound check leaves it alone.
+    /// The user moved B against A, so the checks leave it alone.
     link_by_hand: bool,
     playing: bool,
     /// The last time the two were brought back in step while playing.
     corrected: Instant,
     /// When to go to the exact place, after quick jumps.
     settle: Option<Instant>,
-    check: Check,
+    check: Check<Verdict>,
+    /// Compares the pictures, when the sound isn't the same.
+    pictures: Check<compare::Verdict>,
+    /// Where the frames for that go, while it's running.
+    frames: Option<Sender<Taken>>,
     cancel: Arc<AtomicBool>,
     /// Goes up when the files change, so that late answers are ignored.
     generation: u64,
@@ -310,6 +331,8 @@ impl App {
             corrected: Instant::now(),
             settle: None,
             check: Check::Waiting,
+            pictures: Check::Waiting,
+            frames: None,
             cancel: Arc::default(),
             generation: 0,
             episodes: [Episode::Nothing, Episode::Nothing],
@@ -418,11 +441,16 @@ impl App {
         self.cancel = Arc::default();
         self.generation += 1;
         self.check = Check::Waiting;
+        self.pictures = Check::Waiting;
+        self.frames = None;
         self.link = Link::default();
         self.link_by_hand = false;
         self.playing = false;
         for side in self.sides.iter_mut().flatten() {
             side.player.set_paused(true);
+            if let Some(stills) = &mut side.stills {
+                stills.forget(|p| matches!(p, Purpose::Compare(_)));
+            }
             // With another file next to it, the snapshots may be of other moments.
             if side.started {
                 Self::ask_shots(side, |_| None);
@@ -594,6 +622,8 @@ impl App {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::Sound(generation, result) if generation == self.generation => self.sound_checked(result),
+                Message::Frames(generation, times) if generation == self.generation => self.ask_frames(times),
+                Message::Pictures(generation, result) if generation == self.generation => self.pictures_checked(result),
                 Message::Official(requests, result) => {
                     let episode = match *result {
                         Err(e) => Episode::Failed(e),
@@ -638,7 +668,59 @@ impl App {
         {
             self.set_link(*link);
         }
+        // Copies in different languages have the same pictures.
+        if !matches!(result, Ok(Verdict::Same(_))) {
+            self.start_pictures();
+        }
         self.check = Check::Done(result);
+    }
+
+    fn start_pictures(&mut self) {
+        let [Some(a), Some(b)] = &self.sides else { return };
+        if !(a.player.has_video() && b.player.has_video()) {
+            return;
+        }
+        self.pictures = Check::Running;
+        let lengths = [a, b].map(|s| s.player.state.duration);
+        let (frames, taken) = channel();
+        self.frames = Some(frames);
+        let (tx, ctx, generation) = (self.tx.clone(), self.screen.ctx.clone(), self.generation);
+        std::thread::spawn(move || {
+            // Frames are taken where the window is drawn, so they are asked for from there.
+            let read = |times: [Vec<f64>; 2]| {
+                let counts = times.each_ref().map(Vec::len);
+                let _ = tx.send(Message::Frames(generation, times));
+                ctx.request_repaint();
+                receive(&taken, counts)
+            };
+            let rates = sound::rates(lengths[0], lengths[1], 0.03);
+            let result = compare::compare(lengths, &rates, read);
+            let _ = tx.send(Message::Pictures(generation, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn ask_frames(&mut self, times: [Vec<f64>; 2]) {
+        for (side, times) in self.sides.iter_mut().zip(times) {
+            if let Some(stills) = side.as_mut().and_then(|s| s.stills.as_mut()) {
+                stills.ask_first(times.into_iter().enumerate().map(|(i, time)| (Purpose::Compare(i), time)));
+            }
+        }
+    }
+
+    fn pictures_checked(&mut self, result: Result<compare::Verdict, String>) {
+        self.frames = None;
+        if let Ok(compare::Verdict::Same(link)) = &result
+            && !self.link_by_hand
+        {
+            self.set_link(*link);
+        }
+        self.pictures = Check::Done(result);
+    }
+
+    /// What the sound and the pictures say together.
+    fn compared(&self) -> Compared {
+        together(&self.check, &self.pictures)
     }
 
     fn set_link(&mut self, link: Link) {
@@ -651,10 +733,10 @@ impl App {
         }
     }
 
-    /// The offset the sound check found, if it isn't the one in use.
+    /// The offset the checks found, if it isn't the one in use.
     fn suggested_link(&self) -> Option<Link> {
-        match &self.check {
-            Check::Done(Ok(Verdict::Same(link))) if (link.offset - self.link.offset).abs() > 0.02 => Some(*link),
+        match self.compared() {
+            Compared::Same(link) if (link.offset - self.link.offset).abs() > 0.02 => Some(link),
             _ => None,
         }
     }
@@ -695,11 +777,21 @@ impl App {
     }
 
     fn take_stills(&mut self, ctx: &egui::Context) {
-        for side in self.sides.iter_mut().flatten() {
+        // Without frames the comparison can't go on.
+        if self.sides.iter().flatten().any(|s| s.stills.as_ref().is_none_or(Stills::failed)) {
+            self.frames = None;
+        }
+        for (i, side) in self.sides.iter_mut().enumerate() {
+            let Some(side) = side else { continue };
             let Some(stills) = &mut side.stills else { continue };
             if let Some(still) = stills.poll() {
                 match still.tag {
                     Purpose::Shot(shot) => side.shots[shot] = Some(texture(ctx, &still.image)),
+                    Purpose::Compare(request) => {
+                        if let Some(frames) = &self.frames {
+                            let _ = frames.send((i, request, still.time, still.image));
+                        }
+                    }
                     Purpose::Search(pass) => searched(side, ctx, still.image, still.time, pass),
                 }
             }
@@ -888,7 +980,7 @@ impl App {
         self.sides.iter().flatten().any(|s| s.search.as_ref().is_some_and(|s| s.answer.is_none()))
     }
 
-    /// What the search says about each file, taking the sound into account.
+    /// What the search says about each file, taking into account whether they are the same.
     fn conclusions(&self) -> [Option<Conclusion>; 2] {
         let of = |i: usize| {
             let search = self.sides[i].as_ref()?.search.as_ref()?;
@@ -906,28 +998,49 @@ impl App {
             })
         };
         let mut all = [own(0), own(1)];
-        let ([Some(a), Some(b)], Check::Done(Ok(verdict))) = ([of(0), of(1)], &self.check) else { return all };
+        let [Some(a), Some(b)] = [of(0), of(1)] else { return all };
         // Only within one season, or for one movie, can the two be compared.
         let place = |o: &Official| (o.chosen, o.claim.episode.map(|e| e.0));
         let comparable = place(a.1) == place(b.1);
-        match (verdict, a.0.sure_of(), b.0.sure_of()) {
-            (Verdict::Same(_), Some(x), Some(y)) if !comparable || !x.iter().any(|n| y.contains(n)) => {
+        match (self.compared(), a.0.sure_of(), b.0.sure_of()) {
+            (Compared::Same(_), Some(x), Some(y)) if !comparable || !x.iter().any(|n| y.contains(n)) => {
                 all = [Some(Conclusion::Conflict), Some(Conclusion::Conflict)];
             }
-            (Verdict::Different, Some(x), Some(y)) if comparable && x == y => {
+            (Compared::Different, Some(x), Some(y)) if comparable && x == y => {
                 all = [Some(Conclusion::Conflict), Some(Conclusion::Conflict)];
             }
             // What's known about one is true for the other.
-            (Verdict::Same(_), Some(x), None) if all[1].is_some() => {
+            (Compared::Same(_), Some(x), None) if all[1].is_some() => {
                 all[1] = Some(Conclusion::LikeOther(comparable && is_right(&x, b.1)));
             }
-            (Verdict::Same(_), None, Some(y)) if all[0].is_some() => {
+            (Compared::Same(_), None, Some(y)) if all[0].is_some() => {
                 all[0] = Some(Conclusion::LikeOther(comparable && is_right(&y, a.1)));
             }
             _ => {}
         }
         all
     }
+}
+
+/// The same pictures count for more than another sound, which can be another language.
+fn together(sound: &Check<Verdict>, pictures: &Check<compare::Verdict>) -> Compared {
+    match (sound, pictures) {
+        (Check::Done(Ok(Verdict::Same(link))), _) => Compared::Same(*link),
+        (_, Check::Done(Ok(compare::Verdict::Same(link)))) => Compared::Same(*link),
+        (Check::Done(Ok(Verdict::Different)), _) => Compared::Different,
+        (_, Check::Done(Ok(compare::Verdict::Different))) => Compared::Different,
+        _ => Compared::Unsure,
+    }
+}
+
+/// Waits for this many frames from A and from B.
+fn receive(taken: &Receiver<Taken>, counts: [usize; 2]) -> Result<Frames, String> {
+    let mut frames = counts.map(|count| (0..count).map(|_| None).collect::<Vec<Option<Frame>>>());
+    for _ in 0..counts[0] + counts[1] {
+        let (side, request, time, image) = taken.recv().map_err(|_| "the pictures can't be read")?;
+        frames[side][request] = Some(Frame { time, look: Look::new(&image) });
+    }
+    Ok(frames.map(|side| side.into_iter().flatten().collect()))
 }
 
 /// What a file turned out to be.
@@ -937,12 +1050,12 @@ enum Conclusion {
     /// This episode of the season instead.
     Other(u32),
     Maybe(Vec<u32>),
-    /// The other file is known, and this one has the same sound. Whether that makes it right.
+    /// The other file is known, and this one is the same. Whether that makes it right.
     LikeOther(bool),
     Unknown,
     /// TMDB has no pictures of the expected episode, and it's none of the others.
     NoPictures,
-    /// The sound says something else than the pictures.
+    /// Comparing the two files says something else than the official pictures.
     Conflict,
 }
 
@@ -1128,6 +1241,22 @@ mod tests {
         assert_eq!(clock(3661.2), "1:01:01");
         assert_eq!(clock(-12.0), "-0:12");
         assert_eq!(clock(0.2), "0:00");
+    }
+
+    #[test]
+    fn sound_and_pictures_together() {
+        let link = Link { offset: 2.0, rate: 1.0 };
+        let sound = |verdict| Check::Done(Ok(verdict));
+        let pictures = |verdict| Check::Done(Ok(verdict));
+        let dubbed = || sound(Verdict::Unsure(sound::OTHER_LANGUAGE));
+        assert_eq!(together(&sound(Verdict::Same(link)), &Check::Waiting), Compared::Same(link));
+        assert_eq!(together(&dubbed(), &Check::Running), Compared::Unsure);
+        assert_eq!(together(&dubbed(), &pictures(compare::Verdict::Same(link))), Compared::Same(link));
+        assert_eq!(together(&dubbed(), &pictures(compare::Verdict::Different)), Compared::Different);
+        // A track with the wrong language in its name.
+        let other = || sound(Verdict::Different);
+        assert_eq!(together(&other(), &pictures(compare::Verdict::Same(link))), Compared::Same(link));
+        assert_eq!(together(&other(), &pictures(compare::Verdict::Unsure("why"))), Compared::Different);
     }
 
     #[test]

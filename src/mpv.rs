@@ -751,6 +751,13 @@ impl<T> Stills<T> {
         self.queue.push_back((tag, time, exact));
     }
 
+    /// Asks for pictures at these times before all the others that are waiting.
+    pub fn ask_first(&mut self, requests: impl DoubleEndedIterator<Item = (T, f64)>) {
+        for (tag, time) in requests.rev() {
+            self.queue.push_front((tag, time, true));
+        }
+    }
+
     /// Forgets the requests that aren't wanted any more.
     pub fn forget(&mut self, unwanted: impl Fn(&T) -> bool) {
         self.queue.retain(|(tag, ..)| !unwanted(tag));

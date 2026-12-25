@@ -447,7 +447,7 @@ impl App {
                     }
                 }
                 if let Some(link) = self.suggested_link()
-                    && small_button(ui, "Align", true).on_hover_text("Line them up by their sound").clicked()
+                    && small_button(ui, "Align", true).on_hover_text("Line them up again").clicked()
                 {
                     self.set_link(link);
                 }
@@ -543,18 +543,54 @@ impl App {
             }
             _ => String::new(),
         };
+        let starts = |link: &Link| {
+            let start = match link.offset {
+                o if o.abs() < 0.5 => String::new(),
+                o if o > 0.0 => format!(", B starts {o:.0} s later"),
+                o => format!(", A starts {:.0} s later", -o),
+            };
+            let speed = if link.rate == 1.0 { "" } else { ", at another speed" };
+            format!("{start}{speed}")
+        };
+        let dubbed = matches!(self.check, Check::Done(Ok(Verdict::Unsure(sound::OTHER_LANGUAGE))));
+        // The pictures are only compared when the sound isn't the same.
+        match (&self.pictures, &self.check) {
+            (Check::Running, Check::Done(Ok(Verdict::Different))) => {
+                let text = "The sound doesn't match. Comparing the pictures…";
+                return with(text.into(), plain);
+            }
+            (Check::Running, _) => {
+                let why = if dubbed { "Different languages, so comparing" } else { "Comparing" };
+                return with(format!("{why} the pictures…"), plain);
+            }
+            (Check::Done(Ok(compare::Verdict::Same(link))), _) => {
+                let what = if dubbed { "Same video in different languages" } else { "Same video" };
+                let text = format!("{what}: the pictures match{}.{names}", starts(link));
+                return with(text, (c.success_bg, c.success));
+            }
+            (Check::Done(Ok(compare::Verdict::Different)), Check::Done(Ok(sound))) => {
+                let why = match sound {
+                    Verdict::Unsure(_) => "the pictures don't match",
+                    _ => "neither the sound nor the pictures match",
+                };
+                return with(format!("Different videos: {why}.{names}"), (c.danger_bg, c.danger));
+            }
+            (Check::Done(Ok(compare::Verdict::Different)), _) => {
+                let text = format!("Different videos: the pictures don't match.{names}");
+                return with(text, (c.danger_bg, c.danger));
+            }
+            (Check::Done(Ok(compare::Verdict::Unsure(why))), Check::Done(Ok(Verdict::Unsure(sound)))) => {
+                return with(format!("Can't tell: {sound}, and {why}.{names}"), (c.warning_bg, c.warning));
+            }
+            _ => {}
+        }
         match &self.check {
             Check::Waiting => with("Opening the files…".into(), plain),
             Check::Running => with("Comparing the sound…".into(), plain),
             Check::Done(Err(e)) => with(format!("The sound couldn't be compared: {e}"), plain),
             Check::Done(Ok(Verdict::Same(link))) => {
-                let start = match link.offset {
-                    o if o.abs() < 0.5 => String::new(),
-                    o if o > 0.0 => format!(", B starts {o:.0} s later"),
-                    o => format!(", A starts {:.0} s later", -o),
-                };
-                let speed = if link.rate == 1.0 { "" } else { ", at another speed" };
-                with(format!("Same video: the sound matches{start}{speed}.{names}"), (c.success_bg, c.success))
+                let text = format!("Same video: the sound matches{}.{names}", starts(link));
+                with(text, (c.success_bg, c.success))
             }
             Check::Done(Ok(Verdict::Different)) => {
                 with(format!("Different videos: the sound doesn't match.{names}"), (c.danger_bg, c.danger))
@@ -964,10 +1000,10 @@ fn describe(
             (format!("{file} may be {list}."), why)
         }
         Conclusion::LikeOther(true) => {
-            (format!("{file} looks right: same sound as {other}."), "The other file was recognized by its pictures.")
+            (format!("{file} looks right: same video as {other}."), "The other file was recognized by its pictures.")
         }
         Conclusion::LikeOther(false) => (
-            format!("{file} isn't {expected}: same sound as {other}."),
+            format!("{file} isn't {expected}: same video as {other}."),
             "The other file was recognized by its pictures.",
         ),
         Conclusion::Unknown if season.is_some() => (format!("Can't tell which episode {file} is."), none),
@@ -980,7 +1016,7 @@ fn describe(
             "TMDB has no usable pictures of this episode, and those of the other episodes weren't found.",
         ),
         Conclusion::Conflict => (
-            "The pictures and the sound disagree. Compare A and B by eye.".into(),
+            "The checks disagree. Compare A and B by eye.".into(),
             "One check says that these are the same episode and the other says that they aren't.",
         ),
     }
@@ -1228,7 +1264,7 @@ mod tests {
         assert_eq!(say(Conclusion::Other(7)), "A looks like S02E07, not S02E05: \"Fuse\"");
         assert_eq!(say(Conclusion::Other(8)), "A looks like S02E08, not S02E05");
         assert_eq!(say(Conclusion::Maybe(vec![7, 5])), "A may be S02E05 or S02E07.");
-        assert_eq!(say(Conclusion::LikeOther(true)), "A looks right: same sound as B.");
+        assert_eq!(say(Conclusion::LikeOther(true)), "A looks right: same video as B.");
         let movie = crate::titles::read(std::path::Path::new("Bulb (2010).mkv"));
         let text = describe(&Conclusion::Right, "B", "A", &movie, "Bulb", |_| None);
         assert_eq!(text.0, "B looks right: it has a picture of \"Bulb\".");

@@ -7,6 +7,8 @@ use image::{GrayImage, RgbaImage, imageops};
 
 const WIDTH: u32 = 32;
 const HEIGHT: u32 = 18;
+/// Below this variance a picture is plain.
+const PLAIN: f32 = 10.0;
 
 /// A picture made ready to be compared: grey, without black bars.
 pub struct Look {
@@ -34,6 +36,13 @@ impl Look {
 
     fn shape(&self) -> f32 {
         self.grey.width() as f32 / self.grey.height() as f32
+    }
+
+    /// Whether it's black, or so even that it looks like nothing in particular.
+    pub fn is_plain(&self) -> bool {
+        let part = self.part(self.shape());
+        let mean = part.iter().sum::<f32>() / part.len() as f32;
+        part.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() < PLAIN * part.len() as f32
     }
 
     /// The middle part with the given width-to-height ratio, shrunk.
@@ -92,7 +101,7 @@ fn correlation(a: &[f32], b: &[f32]) -> f32 {
         bb += y * y;
     }
     // A plain black or white frame looks like nothing in particular.
-    if aa < 40.0 * a.len() as f32 * 0.25 || bb < 40.0 * a.len() as f32 * 0.25 {
+    if aa < PLAIN * a.len() as f32 || bb < PLAIN * a.len() as f32 {
         return 0.0;
     }
     ab / (aa * bb).sqrt()
@@ -138,5 +147,6 @@ mod tests {
         let black = Look::new(&RgbaImage::from_pixel(256, 144, Rgba([0, 0, 0, 255])));
         assert_eq!(black.likeness(&Look::new(&scene(1.0, 256, 144))), 0.0);
         assert_eq!(black.likeness(&black), 0.0);
+        assert!(black.is_plain() && !Look::new(&scene(1.0, 256, 144)).is_plain());
     }
 }
