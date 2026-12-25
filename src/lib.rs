@@ -2,6 +2,7 @@
 //! or movie, and which one is right.
 
 pub mod app;
+pub mod compare;
 pub mod identify;
 pub mod mpv;
 pub mod picture;

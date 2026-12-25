@@ -25,6 +25,9 @@ const PIECE: f64 = 15.0;
 /// How far from the expected place a piece is looked for.
 const REACH: f64 = 90.0;
 
+/// Why the sound can't tell when the copies are dubbed.
+pub const OTHER_LANGUAGE: &str = "the soundtracks are in different languages";
+
 /// The time in B for a time in A is `a * rate + offset`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
@@ -119,11 +122,7 @@ fn pair<'a>(a: &'a [Track], b: &'a [Track]) -> Result<(&'a Track, &'a Track, boo
         }
     }
     let unknown = |t: &[&Track]| t.iter().any(|t| language(&t.lang).is_empty());
-    if unknown(&a) || unknown(&b) {
-        Ok((first_a, first_b, false))
-    } else {
-        Err(Verdict::Unsure("the soundtracks are in different languages"))
-    }
+    if unknown(&a) || unknown(&b) { Ok((first_a, first_b, false)) } else { Err(Verdict::Unsure(OTHER_LANGUAGE)) }
 }
 
 pub fn compare(lib: &Arc<Lib>, a: &Source, b: &Source, cancel: &AtomicBool) -> Result<Verdict, String> {
@@ -133,16 +132,22 @@ pub fn compare(lib: &Arc<Lib>, a: &Source, b: &Source, cancel: &AtomicBool) -> R
     };
     let read_a = |from, length| mpv::read_sound(lib, &a.path, track_a.id, from, length, cancel);
     let read_b = |from, length| mpv::read_sound(lib, &b.path, track_b.id, from, length, cancel);
-    // European copies often run 4% faster (25 frames a second instead of 23.976).
-    let ratio = b.duration / a.duration;
-    let film = 24000.0 / 1001.0 / 25.0;
-    let rates = [1.0, film, 1.0 / film];
-    let likely = rates.into_iter().filter(|r| *r == 1.0 || (ratio / r - 1.0).abs() < 0.012).collect::<Vec<_>>();
-    let verdict = decide(a.duration, b.duration, &likely, read_a, read_b, cancel)?;
+    let verdict = decide(a.duration, b.duration, &rates(a.duration, b.duration, 0.012), read_a, read_b, cancel)?;
     Ok(match verdict {
         Verdict::Different if !same_language => Verdict::ProbablyDifferent,
         verdict => verdict,
     })
+}
+
+const FILM: f64 = 24000.0 / 1001.0 / 25.0;
+/// The speeds a copy can have. European ones often run 4% faster (25 frames a second instead
+/// of 23.976).
+pub const SPEEDS: [f64; 3] = [1.0, FILM, 1.0 / FILM];
+
+/// The speeds B can have next to A when their lengths differ by no more than this share.
+pub fn rates(length_a: f64, length_b: f64, slack: f64) -> Vec<f64> {
+    let ratio = length_b / length_a;
+    SPEEDS.into_iter().filter(|r| *r == 1.0 || (ratio / r - 1.0).abs() < slack).collect()
 }
 
 type Samples = Result<Vec<f32>, String>;
