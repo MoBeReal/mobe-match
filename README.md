@@ -81,6 +81,22 @@ episodes, and the list between them goes straight to one.
   comes up twice.
 * Another file dropped on one side takes the place of that one, and **Next** goes on from there.
 
+### All episodes on one screen
+
+**All episodes**, at the top, shows the whole season at once: a row for each episode, with the
+pictures of A and B, the snapshots, what the checks found and the official picture next to each
+other. The colour at the left of a row tells what came out. **One by one** goes back.
+
+* The app goes through the episodes by itself, two at a time and first the ones you can see. It
+  closes the files of a row when it's done with them. The line at the top counts what came out.
+* Click a snapshot to see that moment large. Click a large picture to play both videos in the
+  row, with the slider and its buttons under it. **Close videos** (or Esc) ends that.
+* **Are they the right ones?** looks for the official pictures in all files, one episode after
+  the other. **Right one?** does it for one row.
+* **Open** shows an episode by itself. What was found out about it is kept.
+* The window gets wider for this, and has a size of its own that is remembered. Make it as large
+  as you like: the pictures grow with it.
+
 ## What the app finds out by itself
 
 * **The sound.** Short pieces of A are looked up in B. This works across formats, volumes and
@@ -135,6 +151,8 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 ## Code
 
 * `src/app.rs` is what the app does and `src/app/view.rs` is what the window shows.
+* `src/app/comparison.rs` is everything about two files that are compared, and `src/app/season.rs`
+  is the screen with all episodes.
 * `src/mpv.rs` is the bridge to the mpv engine: the players, the still pictures and the sound.
 * `src/sound.rs` compares the sound of the two files and `src/compare.rs` their pictures.
 * `src/picture.rs` tells how much two pictures look alike.
