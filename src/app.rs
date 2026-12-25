@@ -103,6 +103,8 @@ struct Hint {
     numbers: Vec<u32>,
     /// How many frames are still to come.
     left: usize,
+    /// The one of them that looks most like the picture.
+    best: Option<(Place, Arc<image::RgbaImage>)>,
 }
 
 /// The official pictures of a whole season, or of a movie, which files are searched for.
@@ -207,13 +209,17 @@ impl Search {
             return None;
         }
         let best = self.best.as_ref().filter(|b| b.place.score >= identify::FOUND)?;
-        Some((Hint { picture: best.picture, numbers: self.sure_of()?, left: 0 }, best.place.time))
+        Some((Hint { picture: best.picture, numbers: self.sure_of()?, left: 0, best: None }, best.place.time))
     }
 
-    /// Whether the search can end after the last frame for the hint, with this answer.
-    fn confirms(&self, hint: &Hint, answer: &Answer) -> bool {
-        let shown = self.frames[hint.picture].as_ref().is_some_and(|(place, _)| place.score >= identify::FOUND);
-        shown && self.names(answer).is_none_or(|numbers| numbers == hint.numbers)
+    /// The answer after the last frame for the hint. The files are known to be the same video,
+    /// so a certain match isn't needed: other colours or edges can make the same moment look
+    /// too different for that. Then this file's answer is left to the other one.
+    fn after_hint(&self, hint: &Hint, answer: Answer) -> Answer {
+        if self.names(&answer).as_ref() == Some(&hint.numbers) {
+            return answer;
+        }
+        Answer::Maybe(self.gallery.iter().map(|g| g.owners[hint.picture]).collect())
     }
 
     fn same_gallery(&self, other: &Search) -> bool {
@@ -1279,6 +1285,11 @@ fn searched(side: &mut Side, ctx: &egui::Context, image: image::RgbaImage, time:
     for (picture, official) in gallery.looks.iter().enumerate() {
         let score = official.likeness(&look);
         search.scores.add(picture, score, time);
+        if let Some(hint) = search.hint.as_mut().filter(|h| pass == Pass::Check && h.picture == picture)
+            && hint.best.as_ref().is_none_or(|(before, _)| score > before.score)
+        {
+            hint.best = Some((Place { score, time }, image.clone()));
+        }
         let frame = &mut search.frames[picture];
         let (place, question) = (Place { score, time }, gallery.question(&search.expected, search.duration));
         if frame.as_ref().is_none_or(|(before, _)| question.compare(&place, before).is_gt()) {
@@ -1295,13 +1306,14 @@ fn searched(side: &mut Side, ctx: &egui::Context, image: image::RgbaImage, time:
     let answer = gallery.question(&search.expected, search.duration).answer(&search.scores);
     // Only the expected episode can be found early. For another one all the pictures count.
     let sure = sure && answer == Answer::Right;
-    // It shows the picture that the other file was recognized by.
-    let confirmed = search
-        .hint
-        .as_ref()
-        .filter(|hint| pass == Pass::Check && hint.left == 0 && search.confirms(hint, &answer))
-        .map(|hint| hint.picture);
-    let finished = sure || confirmed.is_some();
+    // The other file is recognized and this one is the same video, so there is no need to go on.
+    let checked = search.hint.as_ref().filter(|hint| pass == Pass::Check && hint.left == 0 && !sure);
+    let answer = match checked {
+        Some(hint) => search.after_hint(hint, answer),
+        None => answer,
+    };
+    let checked = checked.and_then(|hint| Some((hint.picture, hint.best.clone()?)));
+    let finished = sure || checked.is_some();
     if !finished && (pass == Pass::Check || search.done < search.asked) {
         return;
     }
@@ -1311,11 +1323,13 @@ fn searched(side: &mut Side, ctx: &egui::Context, image: image::RgbaImage, time:
     if finished {
         let evidence = || {
             let question = gallery.question(&search.expected, search.duration);
-            Some(question.evidence(&search.scores, &answer)?.0)
+            let (picture, _) = question.evidence(&search.scores, &answer)?;
+            Some((picture, search.frames[picture].clone()?))
         };
-        search.best = confirmed.or_else(evidence).and_then(|picture| {
-            let (place, image) = search.frames[picture].clone()?;
-            Some(Best { place, picture, texture: texture(ctx, &image) })
+        search.best = checked.or_else(evidence).map(|(picture, (place, image))| Best {
+            place,
+            picture,
+            texture: texture(ctx, &image),
         });
         for frame in &mut search.frames {
             frame.take_if(|(place, _)| place.score < identify::FOUND);
@@ -1485,11 +1499,11 @@ mod tests {
             Some(Best { place: Place { score: 0.99, time: 493.0 }, picture: 0, texture: texture(&ctx, &picture(9)) });
         let (hint, time) = b.clue(&a).unwrap();
         assert_eq!((hint.picture, hint.numbers.as_slice(), time), (0, [1].as_slice(), 493.0));
-        // Not there; then there, also when the match isn't certain; but not for another answer.
-        assert!(!a.confirms(&hint, &Answer::Unknown));
-        a.frames[0] = Some((Place { score: 0.97, time: 483.0 }, Arc::new(picture(9))));
-        assert!(a.confirms(&hint, &Answer::Right) && a.confirms(&hint, &Answer::Maybe(vec![0, 1])));
-        assert!(!a.confirms(&hint, &Answer::Other(1)));
+        // The check settles it, also when the picture is hardly recognized here.
+        assert_eq!(a.after_hint(&hint, Answer::Right), Answer::Right);
+        for unclear in [Answer::Unknown, Answer::Other(1), Answer::Maybe(vec![1])] {
+            assert_eq!(a.after_hint(&hint, unclear), Answer::Maybe(vec![0]));
+        }
         // Only once.
         a.hint = Some(hint);
         assert!(b.clue(&a).is_none());

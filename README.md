@@ -94,9 +94,9 @@ video are found too. A subtitle file can also be dropped on a video.
   for a big file on the network. See `src/identify.rs`.
 
   When A and B are the same video, what is found in one counts for both: as soon as one is
-  recognized, the other is checked at the same moment, which takes seconds. An episode with the
-  best bits of a season has pictures that are in other episodes too, so finding those doesn't
-  count against the name.
+  recognized, the other is only looked at around the same moment, which takes seconds. An
+  episode with the best bits of a season has pictures that are in other episodes too, so
+  finding those doesn't count against the name.
 
   The answer is a strong hint, not proof. The app says "can't tell" when no picture is found,
   because some official pictures aren't in the episode at all, and "may be" when pictures of
