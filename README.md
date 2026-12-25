@@ -93,7 +93,8 @@ video are found too. A subtitle file can also be dropped on a video.
   keyframes, and unless that finds the expected episode, a frame every two seconds or so, which can take minutes
   for a big file on the network. See `src/identify.rs`.
 
-  When A and B are the same video, what is found in one counts for both. An episode with the
+  When A and B are the same video, what is found in one counts for both: as soon as one is
+  recognized, the other is checked at the same moment, which takes seconds. An episode with the
   best bits of a season has pictures that are in other episodes too, so finding those doesn't
   count against the name.
 

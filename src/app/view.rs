@@ -1013,11 +1013,14 @@ impl App {
 fn progress(search: &Search) -> (String, Color32) {
     let Some(_) = &search.gallery else { return ("getting the pictures…".into(), p().text_2) };
     if search.answer.is_none() {
+        if search.hint.as_ref().is_some_and(|h| h.left > 0) {
+            return ("checking the same moment…".into(), p().text_2);
+        }
         let done = search.done as f32 / search.asked.max(1) as f32 * 100.0;
         let pass = match search.pass {
             Pass::Quick => "quick look",
             Pass::Thorough => "thorough look",
-            Pass::Close => "nearly done",
+            Pass::Close | Pass::Check => "nearly done",
         };
         return (format!("{pass}, {done:.0}%"), p().text_2);
     }
