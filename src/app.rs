@@ -13,11 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, TextureId, Vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 
 use self::comparison::{Comparison, Tools};
 use crate::folders::{self, Matches, is_kind};
 use crate::mpv::{self, Lib, Screen, Target};
+use crate::system;
 use crate::theme::{self, ThemeChoice};
 use crate::update::{Restart, Updater};
 
@@ -131,6 +133,7 @@ pub struct App {
     waiting: Vec<PathBuf>,
     started: bool,
     message: Option<String>,
+    window: Option<RawWindowHandle>,
     /// When the app last gave the window another size.
     resized: Instant,
     show_settings: bool,
@@ -181,6 +184,7 @@ impl App {
             waiting: files,
             started: false,
             message: None,
+            window: cc.window_handle().ok().map(|w| w.as_raw()),
             resized: Instant::now(),
             show_settings: false,
             updater,
@@ -413,6 +417,10 @@ impl App {
 
     fn resize(&mut self, ctx: &egui::Context, size: Vec2) {
         self.resized = Instant::now();
+        // While it's maximized or snapped, Windows keeps an earlier size for it, and would
+        // give it that one back as soon as it's moved.
+        system::unsnap(self.window);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
     }
 
