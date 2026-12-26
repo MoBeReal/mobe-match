@@ -1,6 +1,6 @@
 //! What the app does: takes the files and folders, and keeps the comparisons of them going.
 //! What is found out about two files is in `app/comparison.rs`, and how it all looks is in
-//! `app/view.rs`. `app/season.rs` compares all episodes of two folders on one screen.
+//! `app/view.rs`. `app/season.rs` has all episodes of one or two folders on one screen.
 
 mod comparison;
 mod season;
@@ -76,10 +76,15 @@ impl Default for Settings {
     }
 }
 
-/// Two folders whose episodes are compared, one by one or all on one screen.
+/// Two folders whose episodes are compared, or one whose episodes are checked against the
+/// official pictures. One by one or all on one screen.
 #[derive(Default)]
 struct Review {
     folders: [Option<PathBuf>; 2],
+    /// Only the first folder, without another one to compare it with.
+    single: bool,
+    /// All episodes on one screen. A single folder begins that way, whatever the settings say.
+    all: bool,
     /// Goes up when the folders change, so that late answers are ignored.
     request: u64,
     /// While the folders are being read.
@@ -109,8 +114,8 @@ impl Review {
     fn start(&self) -> usize {
         let is = |file: &PathBuf| self.first.contains(file);
         let pairs = || self.matches.pairs.iter();
-        let both = pairs().position(|p| p.files.iter().all(is));
-        both.or_else(|| pairs().position(|p| p.files.iter().any(is))).unwrap_or(0)
+        let both = pairs().position(|p| p.files.iter().flatten().all(is));
+        both.or_else(|| pairs().position(|p| p.files.iter().flatten().any(is))).unwrap_or(0)
     }
 }
 
@@ -203,9 +208,9 @@ impl App {
         self.empty() && self.review.folders.iter().all(Option::is_none)
     }
 
-    /// Whether all episodes of two folders are shown on one screen.
+    /// Whether all episodes of the folders are shown on one screen.
     fn showing_all(&self) -> bool {
-        self.settings.all && !self.review.matches.pairs.is_empty()
+        self.review.all && !self.review.matches.pairs.is_empty()
     }
 
     /// Files or folders that were dropped or chosen. `on` is the side under the mouse.
@@ -292,10 +297,28 @@ impl App {
         self.look_through();
     }
 
-    /// Reads the two folders, in the background because they can be on the network.
+    /// The folder that was dropped, while the other one isn't there yet.
+    fn lone_folder(&self) -> Option<usize> {
+        match &self.review.folders {
+            [Some(_), None] if !self.review.single => Some(0),
+            [None, Some(_)] => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Goes on with this folder only: its episodes are checked against the official pictures.
+    fn check_alone(&mut self, side: usize) {
+        self.message = None;
+        self.review.folders = [self.review.folders[side].take(), None];
+        self.review.single = true;
+        self.look_through();
+    }
+
+    /// Reads the folders, in the background because they can be on the network.
     fn look_through(&mut self) {
         let folders = match &self.review.folders {
-            [Some(a), Some(b)] => [a.clone(), b.clone()],
+            [Some(a), Some(b)] => (a.clone(), Some(b.clone())),
+            [Some(a), None] if self.review.single => (a.clone(), None),
             // Without files, the window itself asks for the other one.
             [Some(_), None] | [None, Some(_)] if !self.empty() || self.showing_all() => {
                 let other = usize::from(self.review.folders[0].is_some());
@@ -304,11 +327,16 @@ impl App {
             }
             _ => return,
         };
+        self.review.single = folders.1.is_none();
         self.review.request += 1;
         self.review.looking = true;
         let (tx, ctx, request) = (self.tx.clone(), self.tools.screen.ctx.clone(), self.review.request);
         std::thread::spawn(move || {
-            let _ = tx.send((request, folders::compare(&folders, VIDEOS)));
+            let result = match folders {
+                (a, Some(b)) => folders::compare(&[a, b], VIDEOS),
+                (a, None) => folders::episodes(&a, VIDEOS),
+            };
+            let _ = tx.send((request, result));
             ctx.request_repaint();
         });
     }
@@ -320,15 +348,23 @@ impl App {
         self.review.rows.clear();
         self.review.identify = false;
         match result {
-            Err(e) => self.message = Some(e),
+            Err(e) => {
+                self.message = Some(e);
+                self.review.single = false;
+            }
             Ok(matches) if matches.pairs.is_empty() => {
-                self.message = Some("No episode is in both folders, going by names such as S01E01.".into());
+                let single = std::mem::take(&mut self.review.single);
+                let what = if single { "No episode was found in the folder" } else { "No episode is in both folders" };
+                self.message = Some(format!("{what}, going by names such as S01E01."));
             }
             Ok(matches) => {
                 self.review.rows.resize_with(matches.pairs.len(), || None);
                 self.review.matches = matches;
+                // Checking them is all there is to do with one folder, so that begins right away.
+                self.review.identify = self.review.single;
+                self.review.all = self.review.single || self.settings.all;
                 let message = self.message.take();
-                if self.settings.all {
+                if self.review.all {
                     self.current = Comparison::new(&self.tools);
                     self.review.at = 0;
                     self.review.show = true;
@@ -341,7 +377,7 @@ impl App {
         }
     }
 
-    /// Opens an episode of the two folders on both sides.
+    /// Opens an episode of the folders.
     fn open_pair(&mut self, ctx: &egui::Context, at: usize) {
         let Some(pair) = self.review.matches.pairs.get(at) else { return };
         let files = pair.files.clone();
@@ -356,11 +392,13 @@ impl App {
             self.current.watch();
         } else {
             for (side, file) in files.iter().enumerate() {
-                self.current.open(side, file, true);
+                if let Some(file) = file {
+                    self.current.open(side, file, true);
+                }
             }
             self.current.look_up_names(&self.settings.tmdb_key);
         }
-        if was_empty && !self.settings.all {
+        if was_empty && !self.review.all {
             self.fit_window(ctx);
         }
     }
@@ -375,7 +413,7 @@ impl App {
         }
         if left.finished() {
             left.put_away();
-        } else if self.settings.all {
+        } else if self.review.all {
             left.unwatch();
         } else {
             return;
@@ -457,6 +495,10 @@ impl App {
         if !self.waiting.is_empty() {
             let files = std::mem::take(&mut self.waiting);
             self.take_files(ctx, files, None);
+            // There is no other one to wait for.
+            if let Some(side) = self.lone_folder() {
+                self.check_alone(side);
+            }
         }
         let chosen = std::mem::take(&mut *self.chosen.lock().unwrap());
         for (side, path) in chosen {

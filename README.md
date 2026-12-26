@@ -32,7 +32,7 @@ updated.
 
 The program is written to `target\release\mobe-match.exe`. To use it somewhere else, copy
 `libmpv-2.dll` next to it. `mobe-match.exe "A.mkv" "B.mkv"` opens two files right away, or
-two folders.
+two folders. A single folder is [checked by itself](#a-single-folder).
 
 Close the app before you build it again, or Windows won't let the program be replaced.
 
@@ -43,7 +43,8 @@ Drop a file on a side that's in use to replace it. **Reset** (or Esc) closes bot
 that they can be moved or replaced, and starts again.
 
 To go through a season that you have twice, drop two folders instead, or click **Choose a
-folder** on both sides. See [Two folders](#two-folders).
+folder** on both sides. See [Two folders](#two-folders). For a season that you have only once, see
+[A single folder](#a-single-folder).
 
 | | |
 |---|---|
@@ -96,6 +97,21 @@ other. The colour at the left of a row tells what came out. **One by one** goes 
 * **Open** shows an episode by itself. What was found out about it is kept.
 * The window gets wider for this, and has a size of its own that is remembered. Make it as large
   as you like: the pictures grow with it.
+
+## A single folder
+
+For a season without a second copy: drop its folder, or click **Choose a folder**, and then click
+**Check only this folder**. Each file is searched for the official pictures of the season, and gets
+a row that says whether it is the episode in its name. A file named `S02E05` that holds another
+episode gets, for example, "It looks like S02E07, not S02E05".
+
+* It needs a [TMDB key](#the-tmdb-key), because the official pictures are all there is to go by.
+* It begins by itself, two files at a time, and can take minutes for each episode on the network.
+  You can go on using the app. **Stop** ends it and **Check the rest** goes on.
+* "Can't tell" doesn't mean that the name is wrong: some official pictures aren't in the episode.
+* Click a picture to play the video in its row. **Open** shows the episode by itself.
+* Files whose names don't say which episode they are, such as extras, are counted as "skipped".
+* Drop another folder on the right half to compare the two after all.
 
 ## What the app finds out by itself
 
@@ -152,12 +168,12 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 * `src/app.rs` is what the app does and `src/app/view.rs` is what the window shows.
 * `src/app/comparison.rs` is everything about two files that are compared, and `src/app/season.rs`
-  is the screen with all episodes.
+  is the screen with all episodes of one or two folders.
 * `src/mpv.rs` is the bridge to the mpv engine: the players, the still pictures and the sound.
 * `src/sound.rs` compares the sound of the two files and `src/compare.rs` their pictures.
 * `src/picture.rs` tells how much two pictures look alike.
 * `src/identify.rs` decides which episode a file is from the pictures found in it.
-* `src/folders.rs` pairs the episodes of two folders.
+* `src/folders.rs` finds the episodes of a folder and pairs those of two.
 * `src/titles.rs` reads the names and `src/tmdb.rs` asks TMDB.
 * `src/update.rs` looks for new versions and installs them.
 * `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Twins and MoBe Bookmarks.

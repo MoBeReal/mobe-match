@@ -1,6 +1,6 @@
 //! Two files that are compared: their players, the checks, and what TMDB says about them.
-//! The window has one that's shown, and one for each episode when all of two folders are
-//! compared at once.
+//! The window has one that's shown, and one for each episode when all of the folders are on one
+//! screen. There can also be only one file, which is then checked against TMDB.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -445,9 +445,9 @@ impl Comparison {
         self.sides.iter().all(Option::is_none)
     }
 
-    /// Whether these are the two files.
-    pub(super) fn is_of(&self, files: &[PathBuf; 2]) -> bool {
-        self.sides.iter().zip(files).all(|(side, file)| side.as_ref().is_some_and(|s| s.path == *file))
+    /// Whether these are the files.
+    pub(super) fn is_of(&self, files: &[Option<PathBuf>; 2]) -> bool {
+        self.sides.iter().zip(files).all(|(side, file)| side.as_ref().map(|s| &s.path) == file.as_ref())
     }
 
     /// Opens a file, to be watched or only to be checked.
@@ -533,7 +533,8 @@ impl Comparison {
         !sides().any(Side::busy)
             && !matches!(self.check, Check::Running)
             && !matches!(self.pictures, Check::Running)
-            && (sides().any(failed) || !matches!(self.check, Check::Waiting))
+            // A single file has nothing to be compared with.
+            && (sides().count() == 1 || sides().any(failed) || !matches!(self.check, Check::Waiting))
     }
 
     /// Whether the two were compared, also if that failed.
@@ -1151,6 +1152,17 @@ impl Comparison {
                     _ => false,
                 }
         })
+    }
+
+    /// Whether TMDB didn't have what the names say, or couldn't be asked.
+    pub(super) fn not_found(&self) -> bool {
+        self.episodes.iter().any(|e| matches!(e, Episode::Failed(_)))
+    }
+
+    /// Whether the official pictures can be looked for, and there's no answer from that yet. It
+    /// can have been stopped, or the pictures couldn't be fetched.
+    pub(super) fn unanswered(&self) -> bool {
+        self.finished() && self.can_identify() && self.conclusions().iter().all(Option::is_none)
     }
 
     /// What was looked up for a side, or what its name says.

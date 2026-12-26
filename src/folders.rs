@@ -1,5 +1,5 @@
-//! Finds the episodes that are in both of two folders, such as two copies of a season. The
-//! folders are only read.
+//! Finds the episodes that are in both of two folders, such as two copies of a season, or those
+//! of one folder. The folders are only read.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -10,20 +10,22 @@ use crate::titles::{self, Claim};
 /// How many folders deep videos are looked for: a show, its seasons, and a folder per episode.
 const DEPTH: usize = 3;
 
-/// The same episode in both folders.
+/// The same episode in both folders, or a file of the only folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
-    pub files: [PathBuf; 2],
+    /// The second one is `None` with only one folder.
+    pub files: [Option<PathBuf>; 2],
     /// `S02E05`, or the date. `S02E05 (2)` when a folder has the episode twice.
     pub label: String,
 }
 
-/// What two folders have in common.
+/// What two folders have in common, or what is in one.
 #[derive(Debug, Default, PartialEq)]
 pub struct Matches {
     /// In the order of the episodes.
     pub pairs: Vec<Pair>,
-    /// The videos in each folder that have no partner in the other one.
+    /// The videos in each folder that have no partner in the other one. With one folder, those
+    /// whose names don't say which episode they are.
     pub alone: [Vec<PathBuf>; 2],
 }
 
@@ -41,13 +43,19 @@ pub fn is_kind(path: &Path, kinds: &[&str]) -> bool {
 
 /// Reads both folders and pairs their videos. `kinds` are the file types that count.
 pub fn compare(folders: &[PathBuf; 2], kinds: &[&str]) -> Result<Matches, String> {
-    let read = |folder: &PathBuf| {
-        let mut found = Vec::new();
-        list(folder, kinds, DEPTH, &mut found)
-            .map_err(|e| format!("The folder \"{}\" can't be read: {e}", name(folder)))?;
-        Ok::<_, String>(found)
-    };
-    Ok(pair([read(&folders[0])?, read(&folders[1])?]))
+    Ok(pair([read(&folders[0], kinds)?, read(&folders[1], kinds)?]))
+}
+
+/// Reads one folder, for the episodes in it.
+pub fn episodes(folder: &Path, kinds: &[&str]) -> Result<Matches, String> {
+    Ok(single(read(folder, kinds)?))
+}
+
+fn read(folder: &Path, kinds: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    list(folder, kinds, DEPTH, &mut found)
+        .map_err(|e| format!("The folder \"{}\" can't be read: {e}", name(folder)))?;
+    Ok(found)
 }
 
 /// The last part of a path, or all of it for a drive such as `D:\`.
@@ -86,18 +94,41 @@ fn is_sample(path: &Path) -> bool {
     stem == "sample" || [".sample", "-sample", "_sample"].iter().any(|end| stem.ends_with(end))
 }
 
+/// What the names say, in the order of the episodes.
+fn videos(files: Vec<PathBuf>) -> Vec<Video> {
+    let mut videos: Vec<Video> = files
+        .into_iter()
+        .map(|path| {
+            let claim = titles::read(&path);
+            Video { title: titles::plain(&claim.title), claim, path }
+        })
+        .collect();
+    videos.sort_by(|a, b| order(a).cmp(&order(b)));
+    videos
+}
+
+/// Gives every pair a label of its own.
+#[derive(Default)]
+struct Labels(HashMap<String, usize>);
+
+impl Labels {
+    fn next(&mut self, claim: &Claim) -> String {
+        let code = claim.code().unwrap_or_default();
+        let time = self.0.entry(code.clone()).or_insert(0);
+        *time += 1;
+        if *time == 1 { code } else { format!("{code} ({time})") }
+    }
+}
+
+fn single(files: Vec<PathBuf>) -> Matches {
+    let (episodes, others): (Vec<_>, Vec<_>) = videos(files).into_iter().partition(|v| v.claim.is_series());
+    let mut labels = Labels::default();
+    let pairs = episodes.into_iter().map(|v| Pair { label: labels.next(&v.claim), files: [Some(v.path), None] });
+    Matches { pairs: pairs.collect(), alone: [others.into_iter().map(|v| v.path).collect(), Vec::new()] }
+}
+
 fn pair(files: [Vec<PathBuf>; 2]) -> Matches {
-    let sides = files.map(|files| {
-        let mut videos: Vec<Video> = files
-            .into_iter()
-            .map(|path| {
-                let claim = titles::read(&path);
-                Video { title: titles::plain(&claim.title), claim, path }
-            })
-            .collect();
-        videos.sort_by(|a, b| order(a).cmp(&order(b)));
-        videos
-    });
+    let sides = files.map(videos);
     let shows = sides.each_ref().map(|side| side.iter().map(|v| v.title.as_str()).collect::<HashSet<_>>());
     let mixed = sides.iter().any(|side| is_mixed(side));
     // Titles are often written differently, such as with "The" or "US", so they only matter
@@ -107,18 +138,15 @@ fn pair(files: [Vec<PathBuf>; 2]) -> Matches {
     };
     let mut paired = [HashSet::new(), HashSet::new()];
     let mut pairs = Vec::new();
-    let mut times = HashMap::new();
+    let mut labels = Labels::default();
     // All of them, also when a folder has an episode twice.
     for (i, a) in sides[0].iter().enumerate() {
         for (j, b) in sides[1].iter().enumerate() {
             if a.path != b.path && same_episode(&a.claim, &b.claim) && same_show(a, b) {
                 paired[0].insert(i);
                 paired[1].insert(j);
-                let code = a.claim.code().unwrap_or_default();
-                let time = times.entry(code.clone()).or_insert(0);
-                *time += 1;
-                let label = if *time == 1 { code } else { format!("{code} ({time})") };
-                pairs.push(Pair { files: [a.path.clone(), b.path.clone()], label });
+                let files = [Some(a.path.clone()), Some(b.path.clone())];
+                pairs.push(Pair { files, label: labels.next(&a.claim) });
             }
         }
     }
@@ -158,7 +186,7 @@ mod tests {
         let paths = |folder: &str, names: &[&str]| names.iter().map(|n| Path::new(folder).join(n)).collect();
         let matches = pair([paths("a", a), paths("b", b)]);
         let text = |p: &Pair| {
-            let [a, b] = p.files.each_ref().map(|f| name(f));
+            let [a, b] = p.files.each_ref().map(|f| name(f.as_ref().unwrap()));
             format!("{}: {a} + {b}", p.label)
         };
         (matches.pairs.iter().map(text).collect(), matches.alone.map(|a| a.len()))
@@ -203,6 +231,17 @@ mod tests {
     }
 
     #[test]
+    fn one_folder() {
+        let names =
+            ["Show S01E10.mkv", "Show S01E02 720p.mkv", "Show S01E02 1080p.mkv", "Trailer.mkv", "Film (2010).mkv"];
+        let matches = single(names.map(PathBuf::from).to_vec());
+        let labels: Vec<&str> = matches.pairs.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["S01E02", "S01E02 (2)", "S01E10"]);
+        assert_eq!(matches.pairs[2].files, [Some(PathBuf::from("Show S01E10.mkv")), None]);
+        assert_eq!(matches.alone.map(|a| a.len()), [2, 0]);
+    }
+
+    #[test]
     fn reads_folders() {
         let root = std::env::temp_dir().join(format!("mobe-match-folders-{}", std::process::id()));
         let folders = ["a", "b"].map(|f| root.join(f));
@@ -220,11 +259,16 @@ mod tests {
             std::fs::write(path, "").unwrap();
         }
         let matches = compare(&folders, &["mkv"]);
+        let one = episodes(&folders[1], &["mkv"]);
         let missing = compare(&[folders[0].clone(), root.join("c")], &["mkv"]);
         std::fs::remove_dir_all(&root).unwrap();
         let matches = matches.unwrap();
         assert_eq!(matches.pairs.len(), 1);
-        assert_eq!(matches.pairs[0].files[1], folders[1].join("Show.S01E01.720p").join("show.s01e01.mkv"));
+        let file = folders[1].join("Show.S01E01.720p").join("show.s01e01.mkv");
+        assert_eq!(matches.pairs[0].files[1].as_ref(), Some(&file));
+        let one = one.unwrap();
+        assert_eq!(one.pairs.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), ["S01E01", "S01E02"]);
+        assert_eq!(one.pairs[0].files, [Some(file), None]);
         assert_eq!(matches.alone, [vec![], vec![folders[1].join("Season 1").join("02 - Title.mkv")]]);
         assert!(missing.unwrap_err().starts_with("The folder \"c\" can't be read"));
     }
