@@ -1918,11 +1918,12 @@ dependencies = [
 
 [[package]]
 name = "mobe-match"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "eframe",
  "image",
  "libloading 0.9.1",
+ "raw-window-handle",
  "rfd",
  "rustfft",
  "serde",

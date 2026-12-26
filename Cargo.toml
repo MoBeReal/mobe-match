@@ -1,6 +1,6 @@
 [package]
 name = "mobe-match"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Puts two video files side by side to see whether they are the same episode or movie, and which one is right."
@@ -19,6 +19,8 @@ eframe = { version = "0.38.1", default-features = false, features = [
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Loads the mpv engine (libmpv-2.dll) when the app starts.
 libloading = "0.9"
+# Names the window when Windows is asked about it.
+raw-window-handle = "0.6"
 rfd = "0.18.0"
 rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use eframe::egui::{self, Pos2};
+use raw_window_handle::RawWindowHandle;
 
 /// Opens the file's folder with the file selected.
 pub fn show_in_folder(path: &Path) {
@@ -34,4 +35,33 @@ pub fn mouse(ctx: &egui::Context) -> Option<Pos2> {
     }
     #[cfg(not(windows))]
     ctx.input(|i| i.pointer.latest_pos())
+}
+
+/// Frees the window from the side or corner of the screen it was snapped to. Its size is then
+/// the one from before that.
+pub fn unsnap(window: Option<RawWindowHandle>) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+        let Some(RawWindowHandle::Win32(window)) = window else { return };
+        let window = HWND(window.hwnd.get() as _);
+        let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+        let mut now = RECT::default();
+        let mut kept = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe {
+            // Hidden while the app starts.
+            if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
+                return;
+            }
+            if GetWindowRect(window, &mut now).is_err() || GetWindowPlacement(window, &mut kept).is_err() {
+                return;
+            }
+            // Only a snapped window has another size than the one that's kept for it.
+            if size(now) != size(kept.rcNormalPosition) {
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
 }
