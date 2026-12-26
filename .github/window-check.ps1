@@ -18,9 +18,9 @@ public class W {
  [DllImport("user32.dll")] public static extern void keybd_event(byte k,byte s,uint f,IntPtr e);
 }
 '@
-function H { [W]::FindWindow($null, 'MoBe Match') }
+function Win { [IntPtr][W]::FindWindow([NullString]::Value, "MoBe Match") }
 function Show($what) {
-  $h = H; $r = New-Object W+R; $p = New-Object W+P; $p.len = 44
+  $h = Win; $r = New-Object W+R; $p = New-Object W+P; $p.len = 44
   [void][W]::GetWindowRect($h, [ref]$r); [void][W]::GetWindowPlacement($h, [ref]$p)
   "  {0,-22} {1}x{2} at {3},{4}  maximized={5} snapped={6} kept={7}x{8}" -f $what, ($r.r-$r.l), ($r.b-$r.t), $r.l, $r.t, [W]::IsZoomed($h), [W]::IsWindowArranged($h), ($p.n.r-$p.n.l), ($p.n.b-$p.n.t)
 }
@@ -29,7 +29,7 @@ function Shot($n) {
   $g = [Drawing.Graphics]::FromImage($i); $g.CopyFromScreen(0,0,0,0,$i.Size); $i.Save("$PWD/t/$n.png")
 }
 function Drag {
-  $r = New-Object W+R; [void][W]::GetWindowRect((H), [ref]$r)
+  $r = New-Object W+R; [void][W]::GetWindowRect((Win), [ref]$r)
   $x = $r.l + 150; $y = [Math]::Max($r.t, 0) + 14
   [void][W]::SetCursorPos($x, $y); sleep -m 200; [W]::mouse_event(2,0,0,0,0); sleep -m 200
   1..10 | % { [void][W]::SetCursorPos($x + 12*$_, $y + 10*$_); sleep -m 60 }
@@ -39,23 +39,23 @@ function Key($keys) { foreach ($k in $keys) { [W]::keybd_event($k,0,0,0); sleep 
 function Start-App($exe, $files) {
   $a = @{ FilePath = "$PWD/t/$exe.exe" }; if ($files) { $a.ArgumentList = $files }
   $script:p = Start-Process @a -PassThru
-  foreach ($i in 1..40) { sleep -m 500; if ((H) -ne 0) { break } }; sleep 4; [void][W]::SetForegroundWindow((H))
+  foreach ($i in 1..40) { sleep -m 500; if ((Win) -ne [IntPtr]::Zero) { break } }; sleep 4; [void][W]::SetForegroundWindow((Win))
 }
-function Stop-App { [void][W]::PostMessage((H), 0x10, 0, 0); if (!$p.WaitForExit(8000)) { $p.Kill() }; sleep 1 }
+function Stop-App { [void][W]::PostMessage((Win), 0x10, 0, 0); if (!$p.WaitForExit(8000)) { $p.Kill() }; sleep 1 }
 $files = 1,2 | % { $f = "$PWD/t/Show S01E0$_.mkv"; Set-Content $f x; "`"$f`"" }
 foreach ($exe in 'old','new') {
   "== $exe"
   $data = "$env:APPDATA/MoBe Match"; if (Test-Path $data) { rm -r -Force $data }
   " 1: closed while maximized, then started again"
-  Start-App $exe; Show 'first start'; [void][W]::SetWindowPos((H),0,60,60,800,560,4); sleep 1
-  [void][W]::ShowWindow((H),3); sleep 2; Show 'maximized'; Stop-App
+  Start-App $exe; Show 'first start'; [void][W]::SetWindowPos((Win),0,60,60,800,560,4); sleep 1
+  [void][W]::ShowWindow((Win),3); sleep 2; Show 'maximized'; Stop-App
   Start-App $exe; Show 'started again'; Shot "$exe-1a"; Drag; Show 'dragged'; Shot "$exe-1b"; Stop-App
   $n = 2
   foreach ($how in 'maximized','snapped') {
     " ${n}: files open, $how, then Esc"
     rm -r -Force $data -ErrorAction Ignore
     Start-App $exe $files; Show 'files open'
-    if ($how -eq 'maximized') { [void][W]::ShowWindow((H),3); sleep 2 } else { Key 0x5B,0x25; Key 0x1B; [void][W]::SetForegroundWindow((H)); sleep 1 }
+    if ($how -eq 'maximized') { [void][W]::ShowWindow((Win),3); sleep 2 } else { Key 0x5B,0x25; Key 0x1B; [void][W]::SetForegroundWindow((Win)); sleep 1 }
     Show $how; Shot "$exe-${n}a"; Key @(0x1B); Show 'after Esc'; Shot "$exe-${n}b"; Drag; Show 'dragged'; Shot "$exe-${n}c"; Stop-App
     $n++
   }
