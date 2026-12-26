@@ -19,7 +19,9 @@ use crate::{APP_NAME, compare, system, tmdb, widgets};
 const WHITE: Color32 = Color32::WHITE;
 const WHOLE: Rect = Rect { min: Pos2::ZERO, max: Pos2::new(1.0, 1.0) };
 const GAP: f32 = 8.0;
-const LOOKING: &str = "Looking for the same episodes in both folders…";
+/// The button for a folder without another one.
+const ALONE: &str = "Check only this folder";
+const ALONE_HINT: &str = "Checks each episode against the official pictures on TMDB, to see whether it is what its name says.\nFor a season that you have only once.";
 
 impl App {
     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
@@ -171,7 +173,7 @@ impl App {
         if self.showing_all() {
             self.season(ui, frame);
             // A message goes over the rows, at the bottom, so that they don't move.
-            let looking = self.review.looking.then_some(LOOKING);
+            let looking = self.review.looking.then(|| self.looking());
             if let Some(text) = looking.or(self.message.as_deref()) {
                 let area = ui.max_rect();
                 let text = widgets::truncated(ui, text, theme::semibold(13.0), p().text, area.width() - 40.0);
@@ -214,15 +216,31 @@ impl App {
         ui.advance_cursor_after_rect(Rect::from_min_size(area.min, Vec2::new(area.width(), height + caption)));
 
         if looking {
-            ui.label(RichText::new(LOOKING).size(12.5).color(p().text_2));
+            ui.label(RichText::new(self.looking()).size(12.5).color(p().text_2));
         } else if let Some(message) = self.message.as_ref().or(self.current.problem.as_ref()) {
-            ui.label(RichText::new(message).size(12.5).color(p().warning));
+            // Without files, the box of the folder has the button.
+            let folder = self.lone_folder().filter(|_| !empty);
+            let clicked = ui.horizontal(|ui| {
+                ui.label(RichText::new(message).size(12.5).color(p().warning));
+                folder.is_some() && small_button(ui, ALONE, true).on_hover_text(ALONE_HINT).clicked()
+            });
+            if let Some(side) = folder.filter(|_| clicked.inner) {
+                self.check_alone(side);
+            }
         }
         if !empty {
             self.timeline(ui);
             self.findings(ui);
             self.snapshots(ui);
             self.episode_panel(ui);
+        }
+    }
+
+    fn looking(&self) -> &'static str {
+        if self.review.single {
+            "Looking for the episodes in the folder…"
+        } else {
+            "Looking for the same episodes in both folders…"
         }
     }
 
@@ -243,9 +261,9 @@ impl App {
         (hovering, on)
     }
 
-    /// Goes through the episodes that are in both folders.
+    /// Goes through the episodes of the folders.
     fn pairs_row(&mut self, ui: &mut Ui) {
-        let all = self.settings.all;
+        let all = self.review.all;
         let mut go = self.review.at;
         let mut show = all;
         ui.horizontal(|ui| {
@@ -267,7 +285,7 @@ impl App {
             let count = alone[0].len() + alone[1].len();
             if count > 0 {
                 let text = RichText::new(format!("{count} skipped")).size(12.0).color(p().text_2);
-                ui.label(text).on_hover_text(skipped(alone));
+                ui.label(text).on_hover_text(skipped(alone, self.review.single));
             }
         });
         let ctx = ui.ctx().clone();
@@ -294,8 +312,9 @@ impl App {
             .selected_text(RichText::new(text).font(theme::semibold(13.0)))
             .show_ui(ui, |ui| {
                 for (i, pair) in pairs.iter().enumerate() {
-                    let [a, b] = pair.files.each_ref().map(|f| folders::name(f));
-                    ui.selectable_value(&mut go, i, &pair.label).on_hover_text(format!("A: {a}\nB: {b}"));
+                    let files = NAMES.iter().zip(&pair.files);
+                    let files = files.filter_map(|(n, f)| Some(format!("{n}: {}", folders::name(f.as_ref()?))));
+                    ui.selectable_value(&mut go, i, &pair.label).on_hover_text(files.collect::<Vec<_>>().join("\n"));
                 }
             });
         ui.add_enabled_ui(at + 1 < pairs.len(), |ui| {
@@ -335,7 +354,8 @@ impl App {
         // Without files there's also room for a folder.
         let folder = self.review.folders[i].as_ref().filter(|_| empty).map(|f| folders::name(f));
         let folders = empty && !self.review.folders.iter().all(Option::is_none);
-        let middle = rect.center() - Vec2::new(0.0, if empty && !folders { 14.0 } else { 0.0 });
+        let alone = empty && !self.review.looking && self.lone_folder() == Some(i);
+        let middle = rect.center() - Vec2::new(0.0, if alone || (empty && !folders) { 14.0 } else { 0.0 });
         painter.text(
             middle - Vec2::new(0.0, 22.0),
             Align2::CENTER_CENTER,
@@ -345,7 +365,7 @@ impl App {
         );
         let (text, hint) = match &folder {
             Some(name) => (name.as_str(), "click to choose another folder"),
-            None if folders => ("Drop a folder here", "or click to choose"),
+            None if folders => ("Drop a folder to compare", "or click to choose"),
             None if empty => ("Drop a video or a folder here", "or both at once, or click"),
             None => ("Drop a video here", "or click to choose"),
         };
@@ -360,13 +380,17 @@ impl App {
         );
         let mut choose = folders;
         let mut clicked = response.clicked();
-        if empty && !folders {
+        if alone || (empty && !folders) {
             let place = Rect::from_center_size(middle + Vec2::new(0.0, 62.0), Vec2::new(rect.width() - 20.0, 24.0));
             let layout = Layout::centered_and_justified(egui::Direction::TopDown);
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
-            let button = small_button(&mut ui, "Choose a folder", false);
-            if button
-                .on_hover_text("Compares two folders, such as two copies of a season, episode by episode")
+            if alone {
+                if small_button(&mut ui, ALONE, true).on_hover_text(ALONE_HINT).clicked() {
+                    self.check_alone(i);
+                    return;
+                }
+            } else if small_button(&mut ui, "Choose a folder", false)
+                .on_hover_text("Goes through a season: one that you have twice, or a single folder")
                 .clicked()
             {
                 (choose, clicked) = (true, true);
@@ -444,7 +468,9 @@ impl App {
             }
         }
         // Which one it is, in the corner.
-        badge(&painter, rect, NAMES[i]);
+        if !(self.review.single && self.review.all) {
+            badge(&painter, rect, NAMES[i]);
+        }
         if player.busy() && state.ready && state.error.is_none() {
             // A slow seek, over the network say.
             painter.circle_filled(rect.right_top() + Vec2::new(-12.0, 12.0), 4.0, p().accent);
@@ -972,14 +998,17 @@ impl App {
         // A new key: everything that hasn't been found yet is looked up again.
         let key = &self.settings.tmdb_key;
         if !self.show_settings && !key.trim().is_empty() {
+            let mut again = false;
             let all = self.review.rows.iter_mut().flatten().chain([&mut self.current]);
             for comparison in all {
                 let found = |e: &Episode| matches!(e, Episode::Found(..) | Episode::Loading);
                 if !comparison.episodes.iter().any(found) {
                     comparison.named = [None, None];
                     comparison.look_up_names(key);
+                    again = true;
                 }
             }
+            self.review.identify |= again && self.review.single;
         }
     }
 
@@ -1031,7 +1060,10 @@ impl Comparison {
                 let gallery = self.sides[i].as_ref()?.search.as_ref()?.gallery.as_ref()?;
                 gallery.parts.iter().find(|p| p.number == number).map(|p| p.name.clone())
             };
-            let (text, why) = describe(conclusion, NAMES[i], NAMES[1 - i], &official.claim, &official.name, name);
+            // Without another file, there's no need to say which one.
+            let file = if self.sides[1 - i].is_some() { NAMES[i] } else { "it" };
+            let (text, why) = describe(conclusion, file, NAMES[1 - i], &official.claim, &official.name, name);
+            let text = text[..1].to_uppercase() + &text[1..];
             Some(Line { text, why: why.into(), bg, fg })
         })
     }
@@ -1235,13 +1267,19 @@ impl Line {
 }
 
 /// The files that are left out, for when the mouse is over their number.
-fn skipped(alone: &[Vec<PathBuf>; 2]) -> String {
+fn skipped(alone: &[Vec<PathBuf>; 2], single: bool) -> String {
     const MOST: usize = 12;
-    let mut lines = vec!["These have no partner in the other folder, going by the episode in their names:".to_owned()];
+    let why = if single {
+        "The names of these don't say which episode they are:"
+    } else {
+        "These have no partner in the other folder, going by the episode in their names:"
+    };
+    let mut lines = vec![why.to_owned()];
     for (side, files) in NAMES.iter().zip(alone) {
-        lines.extend(files.iter().take(MOST).map(|f| format!("{side}: {}", folders::name(f))));
+        let side = if single { String::new() } else { format!("{side}: ") };
+        lines.extend(files.iter().take(MOST).map(|f| format!("{side}{}", folders::name(f))));
         if files.len() > MOST {
-            lines.push(format!("{side}: and {} more", files.len() - MOST));
+            lines.push(format!("{side}and {} more", files.len() - MOST));
         }
     }
     lines.join("\n")

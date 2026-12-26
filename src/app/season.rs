@@ -1,5 +1,5 @@
-//! All episodes of two folders on one screen: a row for each, with everything about it next to
-//! each other. The files are read a few at a time and closed again, because they can be on the
+//! All episodes of two folders, or of a single one, on one screen: a row for each, with
+//! everything about it next to each other. The files are read a few at a time and closed again, because they can be on the
 //! network. The row that's played has the videos themselves.
 
 use eframe::egui::{
@@ -43,6 +43,8 @@ enum Action {
 struct Columns {
     name: f32,
     picture: Vec2,
+    /// The width of the picture of B. Nothing with a single folder.
+    second: f32,
     shot: Vec2,
     checks: f32,
     official: Vec2,
@@ -50,13 +52,16 @@ struct Columns {
 
 impl Columns {
     /// The narrowest that everything can be read in. A smaller window scrolls sideways.
-    const LEAST: f32 = 1180.0;
+    fn least(single: bool) -> f32 {
+        if single { 1060.0 } else { 1180.0 }
+    }
 
-    fn new(width: f32) -> Self {
-        let scale = (width / 1420.0).min(1.7);
+    fn new(width: f32, single: bool) -> Self {
+        let scale = (width / if single { 1200.0 } else { 1420.0 }).min(1.7);
         let wide = |w: f32| Vec2::new(w, w * 9.0 / 16.0) * scale;
-        let mut columns =
-            Self { name: 128.0, picture: wide(200.0), shot: wide(70.0), checks: 0.0, official: wide(144.0) };
+        let picture = wide(200.0);
+        let second = if single { 0.0 } else { picture.x };
+        let mut columns = Self { name: 128.0, picture, second, shot: wide(70.0), checks: 0.0, official: wide(144.0) };
         columns.checks = width - columns.lefts()[5] - columns.official.x - PADDING;
         columns
     }
@@ -68,11 +73,18 @@ impl Columns {
     /// Where the columns begin.
     fn lefts(&self) -> [f32; 6] {
         let mut x = PADDING + 4.0;
-        [self.name, self.picture.x, self.picture.x, self.shots(), self.checks, self.official.x].map(|width| {
+        let mut n = 0;
+        self.widths().map(|width| {
             let left = x;
-            x += width + GAP;
+            // Without B there's no gap for it either.
+            x += if n == 2 && self.second == 0.0 { 0.0 } else { width + GAP };
+            n += 1;
             left
         })
+    }
+
+    fn widths(&self) -> [f32; 6] {
+        [self.name, self.picture.x, self.second, self.shots(), self.checks, self.official.x]
     }
 
     fn row(&self) -> f32 {
@@ -83,10 +95,13 @@ impl Columns {
 impl App {
     /// Switches between all episodes on one screen and one by one.
     pub(super) fn show_all(&mut self, ctx: &egui::Context, all: bool) {
-        if self.settings.all == all {
+        if self.review.all == all {
             return;
         }
-        self.settings.all = all;
+        self.review.all = all;
+        if !self.review.single {
+            self.settings.all = all;
+        }
         self.review.show = true;
         self.message = None;
         if all {
@@ -96,8 +111,8 @@ impl App {
                 self.leave_pair();
             }
         } else {
-            // One by one, only the files that are shown are read.
-            self.review.identify = false;
+            // One by one, only the files that are shown are read. A single folder goes on later.
+            self.review.identify &= self.review.single;
             for row in &mut self.review.rows {
                 row.take_if(|r| !r.finished());
             }
@@ -140,7 +155,9 @@ impl App {
             let mut row = Comparison::new(&self.tools);
             row.small = count > MANY;
             for (side, file) in self.review.matches.pairs[next].files.iter().enumerate() {
-                row.open(side, file, false);
+                if let Some(file) = file {
+                    row.open(side, file, false);
+                }
             }
             row.look_up_names(&self.settings.tmdb_key);
             self.review.rows[next] = Some(row);
@@ -174,6 +191,10 @@ impl App {
 
     /// How far it is and what came out, and the button to check which episodes they are.
     pub(super) fn all_summary(&mut self, ui: &mut Ui) {
+        if self.review.single {
+            self.single_summary(ui);
+            return;
+        }
         let count = self.review.rows.len();
         let rows = || (0..count).filter_map(|i| self.row(i));
         let compared: Vec<Compared> = rows().filter(|r| r.is_compared()).map(Comparison::compared).collect();
@@ -216,6 +237,71 @@ impl App {
         }
     }
 
+    /// The same for a single folder, where the official pictures are all there is to go by.
+    fn single_summary(&mut self, ui: &mut Ui) {
+        let label = |ui: &mut Ui, text: String, color| ui.label(RichText::new(text).size(12.5).color(color));
+        if self.settings.tmdb_key.trim().is_empty() {
+            label(ui, "To check the episodes, the app needs a free TMDB key.".into(), p().warning);
+            if small_button(ui, "Add TMDB key…", true).clicked() {
+                self.show_settings = true;
+            }
+            return;
+        }
+        let count = self.review.rows.len();
+        let rows = || (0..count).filter_map(|i| self.row(i));
+        let (mut right, mut wrong, mut unsure, mut failed) = (0, 0, 0, 0);
+        for row in rows() {
+            match &row.conclusions()[0] {
+                Some(Conclusion::Right) => right += 1,
+                Some(Conclusion::Other(_)) => wrong += 1,
+                Some(_) => unsure += 1,
+                None if row.finished() && !row.looking_up() && !row.can_identify() => failed += 1,
+                None => {}
+            }
+        }
+        let done = right + wrong + unsure + failed;
+        let busy = self.review.identify || rows().any(Comparison::searching);
+        if busy {
+            ui.add(egui::Spinner::new().size(14.0));
+        }
+        let text = if done < count { format!("{done} of {count} done") } else { format!("{count} done") };
+        label(ui, text, p().text_2);
+        for (number, text, color) in [
+            (right, "right", p().success),
+            (wrong, "with a wrong name", p().danger),
+            (unsure, "can't tell", p().warning),
+            (failed, "can't be checked", p().warning),
+        ] {
+            if number > 0 {
+                label(ui, format!("·  {number} {text}"), color);
+            }
+        }
+        let left = rows().any(Comparison::unanswered) || count > rows().count();
+        // What TMDB didn't answer. That can have been the network.
+        let missing = rows().any(Comparison::not_found);
+        if busy {
+            if small_button(ui, "Stop", false).clicked() {
+                self.stop_identifying();
+            }
+        } else if left || missing {
+            let label = if left { "Check the rest" } else { "Try again" };
+            let hint = "Goes on looking for the official pictures in the files that have no answer yet.\nThis can take minutes for each episode on the network. You can go on using the app.";
+            if small_button(ui, label, true).on_hover_text(hint).clicked() {
+                let key = self.settings.tmdb_key.clone();
+                for i in 0..count {
+                    let Some(row) = self.row_mut(i) else { continue };
+                    if row.unanswered() {
+                        row.asked = false;
+                    } else if row.not_found() {
+                        row.named = [None, None];
+                        row.look_up_names(&key);
+                    }
+                }
+                self.review.identify = true;
+            }
+        }
+    }
+
     /// The rows.
     pub(super) fn season(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -227,8 +313,10 @@ impl App {
         }
         ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
             // Room for the scroll bar at the right.
-            let columns = Columns::new(ui.available_width().max(Columns::LEAST) - 12.0);
-            ui.set_width(ui.available_width().max(Columns::LEAST));
+            let single = self.review.single;
+            let width = ui.available_width().max(Columns::least(single));
+            let columns = Columns::new(width - 12.0, single);
+            ui.set_width(width);
             self.headings(ui, &columns);
             let open = (!self.empty()).then_some(self.review.at);
             let count = self.review.rows.len();
@@ -274,7 +362,12 @@ impl App {
                     ui.painter().rect_filled(half, CornerRadius::same(12), Color32::from_black_alpha(150));
                     let line = Stroke::new(3.0, p().accent);
                     ui.painter().rect_stroke(half, CornerRadius::same(12), line, StrokeKind::Inside);
-                    let text = format!("Replace folder {name}");
+                    let text = match (self.review.single, i) {
+                        _ if hovering > 1 => format!("Folder {name}"),
+                        (true, 0) => "Check this folder instead".into(),
+                        (true, _) => "Compare with this folder".into(),
+                        (false, _) => format!("Replace folder {name}"),
+                    };
                     let font = theme::semibold(18.0);
                     ui.painter().text(half.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE);
                 }
@@ -314,15 +407,16 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
         let folder = |i: usize| {
             let name = self.review.folders[i].as_ref().map(|f| folders::name(f)).unwrap_or_default();
-            format!("{}: {name}", NAMES[i])
+            if self.review.single { name } else { format!("{}: {name}", NAMES[i]) }
         };
         let titles = ["Episode".into(), folder(0), folder(1), "Snapshots".into(), "Checks".into(), "Official".into()];
-        let widths =
-            [columns.name, columns.picture.x, columns.picture.x, columns.shots(), columns.checks, columns.official.x];
         let no_key = self.settings.tmdb_key.trim().is_empty();
-        for (n, ((title, left), width)) in titles.iter().zip(columns.lefts()).zip(widths).enumerate() {
+        for (n, ((title, left), width)) in titles.iter().zip(columns.lefts()).zip(columns.widths()).enumerate() {
+            if n == 2 && self.review.single {
+                continue;
+            }
             let place = Rect::from_min_size(rect.min + Vec2::new(left, 0.0), Vec2::new(width, rect.height()));
-            if n == 5 && no_key {
+            if n == 5 && no_key && !self.review.single {
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
                 let hint = "With a free TMDB key you see the official title and pictures here.";
                 if small_button(&mut ui, "Add TMDB key…", true).on_hover_text(hint).clicked() {
@@ -343,13 +437,16 @@ impl App {
         let open = self.is_open(i);
         let rect = ui.max_rect();
         let row = self.row(i);
-        let finding = row.map(|r| r.finding());
+        let single = self.review.single;
+        let finding = row.map(|r| if single { self.single_finding(r) } else { r.finding() });
         let answers = row.map(Comparison::answers).unwrap_or_default();
         // The colour at the left tells what came out, also from far away.
         let line = if open { Stroke::new(1.5, p().accent) } else { Stroke::new(1.0, p().border) };
         ui.painter().rect(rect, CornerRadius::same(10), p().sidebar_bg, line, StrokeKind::Inside);
         let wrong = answers.iter().flatten().find(|a| a.fg == p().danger).map(|a| a.fg);
-        let color = wrong.or(finding.as_ref().map(|f| f.2)).filter(|c| *c != p().text_2).unwrap_or(p().border);
+        let alone = answers[0].as_ref().filter(|_| single).map(|a| a.fg);
+        let color =
+            wrong.or(alone).or(finding.as_ref().map(|f| f.2)).filter(|c| *c != p().text_2).unwrap_or(p().border);
         let edge = Rect::from_min_size(rect.min + Vec2::new(4.0, 10.0), Vec2::new(3.0, columns.row() - 20.0));
         ui.painter().rect_filled(edge, CornerRadius::same(2), color);
 
@@ -359,7 +456,7 @@ impl App {
         let column = |n: usize, width: f32| Rect::from_min_size(Pos2::new(lefts[n], top), Vec2::new(width, inner));
 
         let mut action = self.name_column(ui, i, column(0, columns.name));
-        for side in 0..2 {
+        for side in 0..if single { 1 } else { 2 } {
             let place = column(1 + side, columns.picture.x);
             let picture = Rect::from_min_size(place.min, columns.picture);
             if open {
@@ -370,8 +467,8 @@ impl App {
             let caption = Rect::from_min_max(picture.left_bottom() + Vec2::new(0.0, 3.0), place.max);
             if let Some(row) = self.row(i) {
                 view::short_caption(ui, row, side, caption);
-            } else {
-                let name = folders::name(&self.review.matches.pairs[i].files[side]);
+            } else if let Some(file) = &self.review.matches.pairs[i].files[side] {
+                let name = folders::name(file);
                 let name = widgets::truncated(ui, &name, theme::semibold(12.5), p().text_2, caption.width());
                 ui.painter().galley(caption.min, name, p().text_2);
             }
@@ -380,6 +477,8 @@ impl App {
             action = shots_column(ui, row, open, column(3, columns.shots()), columns.shot).or(action);
             official_column(ui, row, column(5, columns.official.x), columns.official);
         }
+        // The answer about a single file is all there is to say.
+        let finding = finding.filter(|_| !single || answers[0].is_none());
         checks_column(ui, self.row(i), finding, answers, column(4, columns.checks));
         if open {
             let place = Rect::from_min_max(Pos2::new(lefts[0], top + inner), rect.max - Vec2::new(PADDING, 4.0));
@@ -388,6 +487,32 @@ impl App {
             self.timeline(&mut ui);
         }
         action
+    }
+
+    /// How far the check of a file of a single folder is, or why there is none.
+    fn single_finding(&self, row: &Comparison) -> (String, Color32, Color32) {
+        let plain = |text: &str| (text.to_owned(), p().field_bg, p().text_2);
+        let problem = |text: String| (text, p().warning_bg, p().warning);
+        let failed = row.sides.iter().flatten().any(|s| s.state().error.is_some());
+        if failed {
+            return problem("This file can't be played.".into());
+        }
+        if row.searching() {
+            return plain("Looking for the official pictures in it…");
+        }
+        if !row.finished() {
+            return plain("Opening the file…");
+        }
+        match &row.episodes[0] {
+            Episode::Nothing => plain("Not checked: there is no TMDB key yet."),
+            Episode::Loading => plain("Asking TMDB…"),
+            Episode::Failed(_) => problem("Can't be checked without the official episode.".into()),
+            Episode::Found(..) if !row.can_identify() => {
+                problem("Can't be checked: its pictures can't be read.".into())
+            }
+            Episode::Found(..) if self.review.identify && !row.asked => plain("Waiting to be checked…"),
+            Episode::Found(..) => plain("Not checked yet."),
+        }
     }
 
     /// Which episode it is, and the buttons for it.
@@ -412,12 +537,10 @@ impl App {
             action = Some(Action::Open);
         }
         if let Some(row) = row
-            && row.finished()
-            && row.can_identify()
-            && !row.asked
+            && row.unanswered()
             && !self.review.identify
         {
-            let hint = "Is it the right one? Looks in both files for the official pictures of the season.\nThis can take minutes for a big file on the network.";
+            let hint = "Is it the right one? Looks in the video for the official pictures of the season.\nThis can take minutes for a big file on the network.";
             if small_button(&mut ui, "Right one?", true).on_hover_text(hint).clicked() {
                 action = Some(Action::Identify);
             }
@@ -447,14 +570,17 @@ impl App {
             let text = wrapped(ui, &text, FontId::proportional(12.0), gray, rect.width() - 16.0, 3);
             painter.galley(rect.center() - text.size() / 2.0, text, gray);
         }
-        view::badge(&painter, rect, NAMES[side]);
+        if !self.review.single {
+            view::badge(&painter, rect, NAMES[side]);
+        }
         if response.hovered() {
             painter.circle_filled(rect.center(), 20.0, Color32::from_black_alpha(170));
             let points = [Vec2::new(-6.0, -9.0), Vec2::new(-6.0, 9.0), Vec2::new(10.0, 0.0)];
             let points = points.map(|v| rect.center() + v).to_vec();
             painter.add(egui::Shape::convex_polygon(points, Color32::WHITE, Stroke::NONE));
         }
-        let clicked = response.on_hover_text("Play both here").clicked();
+        let hint = if self.review.single { "Play it here" } else { "Play both here" };
+        let clicked = response.on_hover_text(hint).clicked();
         clicked.then(|| row.map_or(0.0, |r| r.shot_times()[r.shot]))
     }
 }
@@ -472,11 +598,14 @@ fn shots_column(ui: &mut Ui, row: &Comparison, open: bool, rect: Rect, size: Vec
     let times = row.shot_times();
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+    let both = row.sides.iter().all(Option::is_some);
     for (name, side) in NAMES.iter().zip(&row.sides) {
         let Some(side) = side else { continue };
         ui.horizontal(|ui| {
             let (letter, _) = ui.allocate_exact_size(Vec2::new(12.0, size.y), Sense::hover());
-            ui.painter().text(letter.center(), Align2::CENTER_CENTER, name, theme::semibold(12.0), p().text_2);
+            if both {
+                ui.painter().text(letter.center(), Align2::CENTER_CENTER, name, theme::semibold(12.0), p().text_2);
+            }
             for (shot, (time, texture)) in times.iter().zip(&side.shots).enumerate() {
                 let hint = if open { "Go there" } else { "Show it large" };
                 let response = thumbnail(ui, texture.as_ref(), size, None);
@@ -505,7 +634,8 @@ fn checks_column(
     let mut lines: Vec<Line> = Vec::new();
     match finding {
         Some(finding) => lines.push(finding.into()),
-        None => lines.push((String::from("Waiting…"), p().field_bg, p().text_2).into()),
+        None if row.is_none() => lines.push((String::from("Waiting…"), p().field_bg, p().text_2).into()),
+        None => {}
     }
     if let Some(problem) = row.and_then(|r| r.problem.clone()) {
         lines.push((problem, p().warning_bg, p().warning).into());
@@ -515,7 +645,7 @@ fn checks_column(
     lines.extend(answers.into_iter().flatten().take(if conflict { 1 } else { 2 }));
     let font = theme::semibold(12.5);
     // The first ones may take more, as long as two rows of text are left for each of the others.
-    let (row_height, others) = (15.0, lines.len() - 1);
+    let (row_height, others) = (15.0, lines.len().saturating_sub(1));
     let most = |n: usize, top: f32| {
         let room = rect.bottom() - top - (others - n) as f32 * (2.0 * row_height + 14.0);
         (((room - 10.0) / row_height) as usize).max(1)
@@ -576,10 +706,14 @@ fn found_row(ui: &mut Ui, row: &Comparison, size: Vec2) {
         ui.add_space(12.0 + 4.0);
         for (i, search) in searches() {
             let (text, color) = view::progress(search);
-            let label = format!("{}: {}", NAMES[i], short_progress(search));
+            let (label, file) = if row.sides.iter().all(Option::is_some) {
+                (format!("{}: {}", NAMES[i], short_progress(search)), NAMES[i])
+            } else {
+                (short_progress(search), "the file")
+            };
             let texture = search.best.as_ref().map(|b| &b.texture);
             thumbnail(ui, texture, size, Some((&label, color)))
-                .on_hover_text(format!("The frame of {} that looks most like an official picture\n{text}", NAMES[i]));
+                .on_hover_text(format!("The frame of {file} that looks most like an official picture\n{text}"));
         }
         ui.label(RichText::new("Most like the official picture").size(12.0).color(p().text_2));
     });
@@ -607,11 +741,13 @@ mod tests {
 
     #[test]
     fn columns_fit() {
-        for width in [Columns::LEAST, 1420.0, 1900.0, 2500.0, 3800.0] {
-            let columns = Columns::new(width);
-            let end = columns.lefts()[5] + columns.official.x + PADDING;
-            assert!((end - width).abs() < 0.1, "{width}: {end}");
-            assert!(columns.checks > 120.0, "{width}: {}", columns.checks);
+        for single in [false, true] {
+            for width in [Columns::least(single), 1420.0, 1900.0, 2500.0, 3800.0] {
+                let columns = Columns::new(width, single);
+                let end = columns.lefts()[5] + columns.official.x + PADDING;
+                assert!((end - width).abs() < 0.1, "{width}: {end}");
+                assert!(columns.checks > 120.0, "{width}: {}", columns.checks);
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mobe-match"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Puts two video files side by side to see whether they are the same episode or movie, and which one is right."
