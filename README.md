@@ -2,6 +2,8 @@
 
 A Windows app that puts two video files side by side to see whether they are the same episode or movie, and which one is right. Made for sorting out wrongly named files in a Plex library. It only reads your files: it never changes, moves or deletes them.
 
+![Two copies of an episode side by side in MoBe Match, with the verdict "Same video"](https://raw.githubusercontent.com/MoBeReal/mobe-match/main/docs/screenshot.png)
+
 ## Download
 
 Get the latest `MoBeMatch-…-windows-x64.zip` from [Releases](https://github.com/MoBeReal/mobe-match/releases), unzip it and run `mobe-match.exe`. Keep `libmpv-2.dll` next to it. Windows may warn about an unknown publisher the first time, because the program isn't digitally signed: choose **More info**, then **Run anyway**.
